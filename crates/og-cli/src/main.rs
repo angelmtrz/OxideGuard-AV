@@ -1,0 +1,31 @@
+//! OxideGuard AV on-demand scanner (RF-15).
+//!
+//! Exit codes: 0 no threats found, 1 threats found, 2 the scan could not run.
+
+mod args;
+mod scan;
+
+use std::process::ExitCode;
+
+use args::Command;
+
+/// Exit code when the scan could not run at all.
+const EXIT_ERROR: u8 = 2;
+
+fn main() -> ExitCode {
+    match args::parse(std::env::args_os().skip(1)) {
+        Ok(Command::Help) => {
+            println!("{}", args::USAGE);
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("og-cli {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Scan(options)) => scan::run(&options),
+        Err(message) => {
+            eprintln!("og-cli: {message}\n\n{}", args::USAGE);
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}

@@ -1,8 +1,8 @@
 //! OxideGuard AV application layer.
 //!
-//! Use cases. They depend only on the domain and receive their collaborators
-//! through its ports, so they can be tested without a real engine or database.
+//! Use cases. They receive their collaborators through the domain ports, so
+//! they can be tested without a real engine, file system or database.
 
-mod scan_data;
+mod scan_file;
 
-pub use scan_data::ScanData;
+pub use scan_file::{FileReport, ScanFile, ScanFileError};

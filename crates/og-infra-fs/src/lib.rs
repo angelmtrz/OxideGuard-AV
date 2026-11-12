@@ -1,0 +1,16 @@
+//! Local file system adapters for OxideGuard AV.
+//!
+//! Nothing in this crate follows symbolic links or junctions: a scanner that
+//! follows them can be steered into files outside the requested folder
+//! (threat AM-05).
+
+mod reader;
+mod signatures;
+mod walk;
+
+#[cfg(test)]
+mod test_dir;
+
+pub use reader::{DEFAULT_MAX_FILE_SIZE, FsFileReader};
+pub use signatures::{MemoryHashBlocklist, RuleSource, SignatureError, load_rule_sources};
+pub use walk::{WalkEvent, walk_files};

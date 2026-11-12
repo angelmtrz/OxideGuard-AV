@@ -10,6 +10,19 @@ pub struct Detection {
     pub namespace: String,
 }
 
+impl Detection {
+    /// Namespace of detections that come from the list of known hashes.
+    pub const KNOWN_HASH_NAMESPACE: &'static str = "known-hash";
+
+    /// A detection by exact hash rather than by rule.
+    pub fn known_hash(threat_name: String) -> Self {
+        Self {
+            rule: threat_name,
+            namespace: Self::KNOWN_HASH_NAMESPACE.to_owned(),
+        }
+    }
+}
+
 /// Outcome of scanning one piece of data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {

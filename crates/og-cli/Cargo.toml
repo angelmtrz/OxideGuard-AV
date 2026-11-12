@@ -1,0 +1,16 @@
+[package]
+name = "og-cli"
+description = "OxideGuard AV on-demand command-line scanner."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+og-application.workspace = true
+og-domain.workspace = true
+og-infra-fs.workspace = true
+og-infra-yara.workspace = true
+
+[lints]
+workspace = true

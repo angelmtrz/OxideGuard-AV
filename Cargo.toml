@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/og-domain", "crates/og-application", "crates/og-infra-yara"]
+members = [
+    "crates/og-domain",
+    "crates/og-application",
+    "crates/og-infra-yara",
+    "crates/og-infra-fs",
+    "crates/og-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +16,11 @@ publish = false
 
 [workspace.dependencies]
 og-domain = { path = "crates/og-domain" }
+og-application = { path = "crates/og-application" }
+og-infra-fs = { path = "crates/og-infra-fs" }
+og-infra-yara = { path = "crates/og-infra-yara" }
+# Same version yara-x already brings in, to avoid a second copy.
+sha2 = "0.11"
 # yara-x 1.23.0 does not compile with rsa 0.10.0 final, so Cargo.lock pins
 # rsa 0.10.0-rc.19. After a `cargo update`, restore it with:
 #   cargo update -p rsa --precise 0.10.0-rc.19

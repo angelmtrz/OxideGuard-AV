@@ -1421,11 +1421,29 @@ name = "og-application"
 version = "0.1.0"
 dependencies = [
  "og-domain",
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "og-cli"
+version = "0.1.0"
+dependencies = [
+ "og-application",
+ "og-domain",
+ "og-infra-fs",
+ "og-infra-yara",
 ]
 
 [[package]]
 name = "og-domain"
 version = "0.1.0"
+
+[[package]]
+name = "og-infra-fs"
+version = "0.1.0"
+dependencies = [
+ "og-domain",
+]
 
 [[package]]
 name = "og-infra-yara"
