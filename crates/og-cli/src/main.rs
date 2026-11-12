@@ -1,8 +1,10 @@
 //! OxideGuard AV on-demand scanner (RF-15).
 //!
-//! Exit codes: 0 no threats found, 1 threats found, 2 the scan could not run.
+//! Exit codes: 0 no threats found (or valid rules), 1 threats found, 2 the
+//! operation could not run.
 
 mod args;
+mod check_rules;
 mod scan;
 
 use std::process::ExitCode;
@@ -23,6 +25,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Scan(options)) => scan::run(&options),
+        Ok(Command::CheckRules(options)) => check_rules::run(&options),
         Err(message) => {
             eprintln!("og-cli: {message}\n\n{}", args::USAGE);
             ExitCode::from(EXIT_ERROR)

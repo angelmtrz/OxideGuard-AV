@@ -4,23 +4,31 @@ use std::path::PathBuf;
 pub const USAGE: &str = "\
 Uso:
   og-cli scan <RUTA> --rules <RUTA> [opciones]
+  og-cli check-rules --rules <RUTA> [--wait]
 
-Analiza un archivo, o todos los archivos de una carpeta y sus subcarpetas.
-No sigue enlaces simbolicos ni uniones.
+scan: analiza un archivo, o todos los archivos de una carpeta y sus
+subcarpetas. No sigue enlaces simbolicos ni uniones.
 
-Opciones:
   --rules <RUTA>       Archivo de reglas YARA, o carpeta con archivos .yar/.yara
   --hashes <ARCHIVO>   Lista de malware conocido: una linea por hash, con el
                        formato <sha256> <nombre de la amenaza>
   --max-size-mb <N>    No analizar archivos de mas de N MB (por defecto 100)
   --quiet              No mostrar los archivos omitidos
+
+check-rules: comprueba que las reglas compilan y muestra cuantas son.
+
+  --rules <RUTA>       Archivo de reglas YARA, o carpeta con archivos .yar/.yara
+  --wait               Mantener las reglas cargadas hasta pulsar Intro, para
+                       medir la memoria que ocupan
+
+Opciones generales:
   --help               Mostrar esta ayuda
   --version            Mostrar la version
 
 Codigos de salida:
-  0  No se encontraron amenazas en los archivos analizados
-  1  Se encontraron amenazas
-  2  El analisis no pudo ejecutarse";
+  0  scan: sin amenazas en los archivos analizados; check-rules: reglas validas
+  1  scan: se encontraron amenazas
+  2  La operacion no pudo ejecutarse";
 
 const DEFAULT_MAX_SIZE_MB: u64 = 100;
 
@@ -29,6 +37,7 @@ pub enum Command {
     Help,
     Version,
     Scan(ScanOptions),
+    CheckRules(CheckRulesOptions),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +50,13 @@ pub struct ScanOptions {
     pub quiet: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckRulesOptions {
+    pub rules: PathBuf,
+    /// Keep the rules loaded until a line arrives on standard input.
+    pub wait: bool,
+}
+
 /// Parses the arguments after the program name. The error is a message for
 /// the user.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -50,12 +66,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         return Err("falta el comando".to_owned());
     };
     match command.to_str() {
-        Some("--help" | "-h") => return Ok(Command::Help),
-        Some("--version" | "-V") => return Ok(Command::Version),
-        Some("scan") => {}
-        _ => return Err(format!("comando desconocido: {}", command.display())),
+        Some("--help" | "-h") => Ok(Command::Help),
+        Some("--version" | "-V") => Ok(Command::Version),
+        Some("scan") => parse_scan(&mut args),
+        Some("check-rules") => parse_check_rules(&mut args),
+        _ => Err(format!("comando desconocido: {}", command.display())),
     }
+}
 
+fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut target = None;
     let mut rules = None;
     let mut hashes = None;
@@ -65,10 +84,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
-            Some("--rules") => rules = Some(PathBuf::from(value(&mut args, "--rules")?)),
-            Some("--hashes") => hashes = Some(PathBuf::from(value(&mut args, "--hashes")?)),
+            Some("--rules") => rules = Some(PathBuf::from(value(args, "--rules")?)),
+            Some("--hashes") => hashes = Some(PathBuf::from(value(args, "--hashes")?)),
             Some("--max-size-mb") => {
-                max_size_mb = value(&mut args, "--max-size-mb")?
+                max_size_mb = value(args, "--max-size-mb")?
                     .to_str()
                     .and_then(|text| text.parse().ok())
                     .filter(|megabytes| *megabytes > 0)
@@ -89,6 +108,25 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         hashes,
         max_size: max_size_mb.saturating_mul(1024 * 1024),
         quiet,
+    }))
+}
+
+fn parse_check_rules(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut rules = None;
+    let mut wait = false;
+
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--rules") => rules = Some(PathBuf::from(value(args, "--rules")?)),
+            Some("--wait") => wait = true,
+            _ => return Err(format!("opcion desconocida: {}", arg.display())),
+        }
+    }
+
+    Ok(Command::CheckRules(CheckRulesOptions {
+        rules: rules.ok_or("falta --rules con las reglas YARA")?,
+        wait,
     }))
 }
 
@@ -149,15 +187,34 @@ mod tests {
     }
 
     #[test]
+    fn check_rules_is_parsed_with_and_without_wait() {
+        assert_eq!(
+            parse_str(&["check-rules", "--rules", "rules"]),
+            Ok(Command::CheckRules(CheckRulesOptions {
+                rules: PathBuf::from("rules"),
+                wait: false,
+            }))
+        );
+        assert_eq!(
+            parse_str(&["check-rules", "--wait", "--rules", "rules"]),
+            Ok(Command::CheckRules(CheckRulesOptions {
+                rules: PathBuf::from("rules"),
+                wait: true,
+            }))
+        );
+    }
+
+    #[test]
     fn help_and_version_are_recognized() {
         assert_eq!(parse_str(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["scan", "--help"]), Ok(Command::Help));
+        assert_eq!(parse_str(&["check-rules", "--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["--version"]), Ok(Command::Version));
     }
 
     #[test]
     fn invalid_command_lines_are_rejected() {
-        let invalid: [&[&str]; 9] = [
+        let invalid: [&[&str]; 12] = [
             &[],
             &["delete"],
             &["scan"],
@@ -167,6 +224,9 @@ mod tests {
             &["scan", "target", "other", "--rules", "rules"],
             &["scan", "target", "--rules", "rules", "--max-size-mb", "0"],
             &["scan", "target", "--rules", "rules", "--unknown"],
+            &["check-rules"],
+            &["check-rules", "--rules"],
+            &["check-rules", "--rules", "rules", "extra"],
         ];
 
         for args in invalid {

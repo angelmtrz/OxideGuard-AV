@@ -67,6 +67,11 @@ impl YaraEngine {
         })
     }
 
+    /// Number of rules in the compiled set.
+    pub fn rule_count(&self) -> usize {
+        self.rules.iter().count()
+    }
+
     /// Replaces the per-scan time limit.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;

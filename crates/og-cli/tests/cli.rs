@@ -288,6 +288,30 @@ fn a_malformed_hash_list_exits_with_2() {
 }
 
 #[test]
+fn check_rules_counts_valid_rules_and_exits_with_0() {
+    let fixture = Fixture::new();
+
+    let run = cli(&["check-rules", "--rules", fixture.rules.to_str().unwrap()]);
+
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Reglas: 1  Archivos: 1"));
+}
+
+#[test]
+fn check_rules_exits_with_2_when_the_rules_do_not_compile() {
+    let fixture = Fixture::new();
+    let broken = fixture.support.write(
+        "broken.yar",
+        b"rule Broken { condition: unknown_identifier }",
+    );
+
+    let run = cli(&["check-rules", "--rules", broken.to_str().unwrap()]);
+
+    assert_eq!(run.code, 2);
+    assert!(run.stderr.contains("no compilan"));
+}
+
+#[test]
 fn a_bad_command_line_exits_with_2_and_shows_the_usage() {
     let run = cli(&[]);
 
