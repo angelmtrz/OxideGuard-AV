@@ -1,0 +1,77 @@
+//! Acceptance tests for HU-02: the engine detects the EICAR test file and
+//! reports rule compilation errors without panicking.
+
+use og_domain::ScanEngine;
+use og_infra_yara::YaraEngine;
+
+/// Matches the fixed marker of the EICAR antivirus test file.
+const EICAR_RULE: &str = r#"
+rule EICAR_Test_File {
+    meta:
+        description = "EICAR antivirus test file"
+    strings:
+        $marker = "$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    condition:
+        filesize < 256 and $marker
+}
+"#;
+
+/// The EICAR test file, assembled at run time.
+///
+/// It is split in two on purpose: a source file containing the complete
+/// string could be quarantined by the antivirus on the developer's machine.
+fn eicar_file() -> Vec<u8> {
+    let head = r"X5O!P%@AP[4\PZX54(P^)7CC)7}";
+    let tail = "$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    format!("{head}{tail}").into_bytes()
+}
+
+fn engine() -> YaraEngine {
+    YaraEngine::from_sources([EICAR_RULE]).expect("the EICAR rule compiles")
+}
+
+#[test]
+fn detects_the_eicar_test_file() {
+    let detections = engine().scan(&eicar_file()).unwrap();
+
+    assert_eq!(detections.len(), 1);
+    assert_eq!(detections[0].rule, "EICAR_Test_File");
+}
+
+#[test]
+fn clean_data_has_no_detections() {
+    let detections = engine().scan(b"just some harmless text").unwrap();
+
+    assert!(detections.is_empty());
+}
+
+#[test]
+fn empty_data_has_no_detections() {
+    let detections = engine().scan(b"").unwrap();
+
+    assert!(detections.is_empty());
+}
+
+#[test]
+fn a_broken_rule_is_reported_as_an_error() {
+    let broken = "rule Broken { condition: this_identifier_does_not_exist }";
+
+    let error = YaraEngine::from_sources([broken])
+        .err()
+        .expect("a rule with an unknown identifier must not compile");
+
+    assert_eq!(error.messages.len(), 1);
+    assert!(!error.messages[0].is_empty());
+}
+
+#[test]
+fn every_broken_source_is_reported_and_no_engine_is_built() {
+    let broken_a = "rule A { condition: unknown_a }";
+    let broken_b = "rule B { condition: unknown_b }";
+
+    let error = YaraEngine::from_sources([EICAR_RULE, broken_a, broken_b])
+        .err()
+        .expect("one broken source must prevent building the engine");
+
+    assert_eq!(error.messages.len(), 2);
+}

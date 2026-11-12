@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/og-domain", "crates/og-application", "crates/og-infra-yara"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+og-domain = { path = "crates/og-domain" }
+# yara-x 1.23.0 does not compile with rsa 0.10.0 final, so Cargo.lock pins
+# rsa 0.10.0-rc.19. After a `cargo update`, restore it with:
+#   cargo update -p rsa --precise 0.10.0-rc.19
+# Remove this note once a yara-x release builds with the final rsa.
+yara-x = "1.23"
+
+# RNF-11: `unsafe` is forbidden by default. An infrastructure crate that needs
+# to call the Windows API must opt out explicitly in its own manifest.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
