@@ -5,7 +5,10 @@ members = [
     "crates/og-application",
     "crates/og-infra-yara",
     "crates/og-infra-fs",
+    "crates/og-infra-sqlite",
+    "crates/og-infra-windows",
     "crates/og-cli",
+    "crates/og-service",
 ]
 
 [workspace.package]
@@ -18,7 +21,14 @@ publish = false
 og-domain = { path = "crates/og-domain" }
 og-application = { path = "crates/og-application" }
 og-infra-fs = { path = "crates/og-infra-fs" }
+og-infra-sqlite = { path = "crates/og-infra-sqlite" }
+og-infra-windows = { path = "crates/og-infra-windows" }
 og-infra-yara = { path = "crates/og-infra-yara" }
+# `bundled` compiles SQLite into the binary, so the product does not depend
+# on whatever SQLite version the machine has.
+rusqlite = { version = "0.42", features = ["bundled"] }
+windows-service = "0.8"
+windows-sys = "0.61"
 # Same version yara-x already brings in, to avoid a second copy.
 sha2 = "0.11"
 # yara-x 1.23.0 does not compile with rsa 0.10.0 final, so Cargo.lock pins

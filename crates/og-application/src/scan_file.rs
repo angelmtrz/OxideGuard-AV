@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use og_domain::{
-    Detection, FileReader, HashBlocklist, ReadError, ScanEngine, ScanError, Sha256, Verdict,
+    CleanCache, Detection, FileReader, HashBlocklist, ReadError, ScanEngine, ScanError, Sha256,
+    SignatureSetId, Verdict,
 };
 use sha2::Digest;
 
@@ -14,6 +15,9 @@ pub struct FileReport {
     pub sha256: Sha256,
     pub size: u64,
     pub verdict: Verdict,
+    /// True when the verdict came from the clean-file cache and the content
+    /// was not read.
+    pub cached: bool,
 }
 
 /// Why a file got no verdict. It must not be treated as clean.
@@ -46,13 +50,34 @@ impl From<ScanError> for ScanFileError {
     }
 }
 
-/// Use case: decide whether a file is malicious (RF-04).
+/// Computes the fingerprint of a signature set from its parts, such as each
+/// rule source and the hash list.
 ///
-/// The content is read once and used for both the hash and the rule scan.
+/// The parts must be given in a stable order. Each one is hashed with its
+/// length, so moving bytes from one part to the next changes the result.
+pub fn signature_set_id<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> SignatureSetId {
+    let mut hasher = sha2::Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    SignatureSetId::new(Sha256::from_bytes(hasher.finalize().into()))
+}
+
+struct Cache {
+    store: Arc<dyn CleanCache>,
+    signatures: SignatureSetId,
+}
+
+/// Use case: decide whether a file is malicious (RF-04, RF-07).
+///
+/// The content is read at most once and used for both the hash and the rule
+/// scan. With a cache, a file already found clean is not read at all.
 pub struct ScanFile {
     reader: Arc<dyn FileReader>,
     blocklist: Arc<dyn HashBlocklist>,
     engine: Arc<dyn ScanEngine>,
+    cache: Option<Cache>,
 }
 
 impl ScanFile {
@@ -65,11 +90,36 @@ impl ScanFile {
             reader,
             blocklist,
             engine,
+            cache: None,
         }
     }
 
+    /// Enables the clean-file cache. `signatures` must identify the rules and
+    /// hash list this use case was built with.
+    pub fn with_cache(mut self, store: Arc<dyn CleanCache>, signatures: SignatureSetId) -> Self {
+        self.cache = Some(Cache { store, signatures });
+        self
+    }
+
     pub fn execute(&self, path: &Path) -> Result<FileReport, ScanFileError> {
-        let data = self.reader.read(path)?;
+        let file = self.reader.open(path)?;
+        // Taken before reading: if the file changes while it is being read,
+        // the stored identity is the older one and simply never matches again.
+        let identity = file.identity().cloned();
+
+        if let (Some(cache), Some(identity)) = (&self.cache, &identity) {
+            // A cache failure is not a scan failure: the file is scanned.
+            if let Ok(Some(sha256)) = cache.store.lookup(identity, &cache.signatures) {
+                return Ok(FileReport {
+                    sha256,
+                    size: identity.size,
+                    verdict: Verdict::Clean,
+                    cached: true,
+                });
+            }
+        }
+
+        let data = file.read()?;
         let sha256 = Sha256::from_bytes(sha2::Sha256::digest(&data).into());
 
         // A known hash is conclusive, so the slower rule scan is skipped.
@@ -77,11 +127,20 @@ impl ScanFile {
             Some(threat_name) => vec![Detection::known_hash(threat_name)],
             None => self.engine.scan(&data)?,
         };
+        let verdict = Verdict::from_detections(detections);
+
+        if let (Some(cache), Some(identity), Verdict::Clean) = (&self.cache, &identity, &verdict) {
+            // Failing to remember only costs a rescan next time.
+            let _ = cache
+                .store
+                .record_clean(identity, &sha256, &cache.signatures);
+        }
 
         Ok(FileReport {
             sha256,
             size: data.len() as u64,
-            verdict: Verdict::from_detections(detections),
+            verdict,
+            cached: false,
         })
     }
 }
@@ -89,20 +148,48 @@ impl ScanFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use og_domain::{CacheError, FileIdentity, OpenedFile};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-    /// Reader that returns fixed content and counts how often it is used.
+    struct FakeFile {
+        identity: Option<FileIdentity>,
+        content: Result<Vec<u8>, ReadError>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl OpenedFile for FakeFile {
+        fn identity(&self) -> Option<&FileIdentity> {
+            self.identity.as_ref()
+        }
+
+        fn read(self: Box<Self>) -> Result<Vec<u8>, ReadError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.content
+        }
+    }
+
+    /// Reader that serves one fixed file and counts how often it is read.
     struct FakeReader {
-        result: Result<Vec<u8>, ReadError>,
-        reads: AtomicUsize,
+        open_error: Option<ReadError>,
+        identity: Mutex<Option<FileIdentity>>,
+        content: Result<Vec<u8>, ReadError>,
+        reads: Arc<AtomicUsize>,
     }
 
     impl FileReader for FakeReader {
-        fn read(&self, _path: &Path) -> Result<Vec<u8>, ReadError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.result.clone()
+        fn open(&self, _path: &Path) -> Result<Box<dyn OpenedFile>, ReadError> {
+            if let Some(error) = &self.open_error {
+                return Err(error.clone());
+            }
+            Ok(Box::new(FakeFile {
+                identity: self.identity.lock().unwrap().clone(),
+                content: self.content.clone(),
+                reads: self.reads.clone(),
+            }))
         }
     }
 
@@ -131,34 +218,91 @@ mod tests {
         }
     }
 
+    /// Cache kept in memory, which can be told to fail.
+    #[derive(Default)]
+    struct FakeCache {
+        entries: Mutex<HashMap<(FileIdentity, SignatureSetId), Sha256>>,
+        failing: bool,
+    }
+
+    impl CleanCache for FakeCache {
+        fn lookup(
+            &self,
+            file: &FileIdentity,
+            signatures: &SignatureSetId,
+        ) -> Result<Option<Sha256>, CacheError> {
+            if self.failing {
+                return Err(CacheError("broken".to_owned()));
+            }
+            let entries = self.entries.lock().unwrap();
+            Ok(entries.get(&(file.clone(), *signatures)).copied())
+        }
+
+        fn record_clean(
+            &self,
+            file: &FileIdentity,
+            sha256: &Sha256,
+            signatures: &SignatureSetId,
+        ) -> Result<(), CacheError> {
+            if self.failing {
+                return Err(CacheError("broken".to_owned()));
+            }
+            let mut entries = self.entries.lock().unwrap();
+            entries.insert((file.clone(), *signatures), *sha256);
+            Ok(())
+        }
+    }
+
     struct Fixture {
         reader: Arc<FakeReader>,
         engine: Arc<FakeEngine>,
-        use_case: ScanFile,
+        blocklist: Arc<FakeBlocklist>,
     }
 
-    fn fixture(
-        read: Result<Vec<u8>, ReadError>,
-        known_hash: Option<(Sha256, &'static str)>,
-        scan: Result<Vec<Detection>, ScanError>,
-    ) -> Fixture {
-        let reader = Arc::new(FakeReader {
-            result: read,
-            reads: AtomicUsize::new(0),
-        });
-        let engine = Arc::new(FakeEngine {
-            result: scan,
-            scans: AtomicUsize::new(0),
-        });
-        let use_case = ScanFile::new(
-            reader.clone(),
-            Arc::new(FakeBlocklist(known_hash)),
-            engine.clone(),
-        );
-        Fixture {
-            reader,
-            engine,
-            use_case,
+    impl Fixture {
+        fn new(scan: Result<Vec<Detection>, ScanError>) -> Self {
+            Self {
+                reader: Arc::new(FakeReader {
+                    open_error: None,
+                    identity: Mutex::new(None),
+                    content: Ok(b"abc".to_vec()),
+                    reads: Arc::new(AtomicUsize::new(0)),
+                }),
+                engine: Arc::new(FakeEngine {
+                    result: scan,
+                    scans: AtomicUsize::new(0),
+                }),
+                blocklist: Arc::new(FakeBlocklist(None)),
+            }
+        }
+
+        fn clean() -> Self {
+            Self::new(Ok(Vec::new()))
+        }
+
+        fn with_identity(self, identity: FileIdentity) -> Self {
+            *self.reader.identity.lock().unwrap() = Some(identity);
+            self
+        }
+
+        fn set_identity(&self, identity: FileIdentity) {
+            *self.reader.identity.lock().unwrap() = Some(identity);
+        }
+
+        fn use_case(&self) -> ScanFile {
+            ScanFile::new(
+                self.reader.clone(),
+                self.blocklist.clone(),
+                self.engine.clone(),
+            )
+        }
+
+        fn reads(&self) -> usize {
+            self.reader.reads.load(Ordering::SeqCst)
+        }
+
+        fn scans(&self) -> usize {
+            self.engine.scans.load(Ordering::SeqCst)
         }
     }
 
@@ -169,35 +313,50 @@ mod tests {
         }
     }
 
+    fn identity() -> FileIdentity {
+        FileIdentity {
+            volume: "volume-a".to_owned(),
+            file_id: 42,
+            size: 3,
+            last_write_time: 1000,
+            usn: 7,
+        }
+    }
+
+    fn signatures(tag: &[u8]) -> SignatureSetId {
+        signature_set_id([tag])
+    }
+
     fn path() -> &'static Path {
         Path::new("sample.bin")
     }
 
     #[test]
     fn clean_file_reports_hash_and_size() {
-        let fixture = fixture(Ok(b"abc".to_vec()), None, Ok(Vec::new()));
+        let fixture = Fixture::clean();
 
-        let report = fixture.use_case.execute(path()).unwrap();
+        let report = fixture.use_case().execute(path()).unwrap();
 
         assert_eq!(report.verdict, Verdict::Clean);
         assert_eq!(report.sha256.to_string(), ABC_SHA256);
         assert_eq!(report.size, 3);
+        assert!(!report.cached);
     }
 
     #[test]
     fn the_file_is_read_only_once() {
-        let fixture = fixture(Ok(b"abc".to_vec()), None, Ok(vec![rule_detection()]));
+        let fixture = Fixture::new(Ok(vec![rule_detection()]));
 
-        fixture.use_case.execute(path()).unwrap();
+        fixture.use_case().execute(path()).unwrap();
 
-        assert_eq!(fixture.reader.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.reads(), 1);
     }
 
     #[test]
     fn rule_match_is_malicious_and_keeps_the_hash() {
-        let fixture = fixture(Ok(b"abc".to_vec()), None, Ok(vec![rule_detection()]));
+        let fixture = Fixture::new(Ok(vec![rule_detection()]));
 
-        let report = fixture.use_case.execute(path()).unwrap();
+        let report = fixture.use_case().execute(path()).unwrap();
 
         assert_eq!(report.verdict.threat_name(), Some("Test_Rule"));
         assert_eq!(report.sha256.to_string(), ABC_SHA256);
@@ -205,35 +364,150 @@ mod tests {
 
     #[test]
     fn known_hash_is_malicious_without_running_the_engine() {
+        let mut fixture = Fixture::clean();
         let known = Sha256::from_hex(ABC_SHA256).unwrap();
-        let fixture = fixture(
-            Ok(b"abc".to_vec()),
-            Some((known, "Known.Malware")),
-            Ok(Vec::new()),
-        );
+        fixture.blocklist = Arc::new(FakeBlocklist(Some((known, "Known.Malware"))));
 
-        let report = fixture.use_case.execute(path()).unwrap();
+        let report = fixture.use_case().execute(path()).unwrap();
 
         assert_eq!(report.verdict.threat_name(), Some("Known.Malware"));
-        assert_eq!(fixture.engine.scans.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.scans(), 0);
     }
 
     #[test]
-    fn unreadable_file_is_an_error_and_is_not_scanned() {
-        let fixture = fixture(Err(ReadError::NotRegularFile), None, Ok(Vec::new()));
+    fn a_file_that_cannot_be_opened_is_an_error_and_is_not_scanned() {
+        let mut fixture = Fixture::clean();
+        fixture.reader = Arc::new(FakeReader {
+            open_error: Some(ReadError::NotRegularFile),
+            identity: Mutex::new(None),
+            content: Ok(Vec::new()),
+            reads: Arc::new(AtomicUsize::new(0)),
+        });
 
-        let result = fixture.use_case.execute(path());
+        let result = fixture.use_case().execute(path());
 
         assert_eq!(result, Err(ScanFileError::Read(ReadError::NotRegularFile)));
-        assert_eq!(fixture.engine.scans.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.scans(), 0);
     }
 
     #[test]
     fn engine_failure_is_an_error_not_a_clean_verdict() {
-        let fixture = fixture(Ok(b"abc".to_vec()), None, Err(ScanError::Timeout));
+        let fixture = Fixture::new(Err(ScanError::Timeout));
 
-        let result = fixture.use_case.execute(path());
+        let result = fixture.use_case().execute(path());
 
         assert_eq!(result, Err(ScanFileError::Scan(ScanError::Timeout)));
+    }
+
+    #[test]
+    fn a_clean_file_is_served_from_the_cache_the_second_time() {
+        let fixture = Fixture::clean().with_identity(identity());
+        let use_case = fixture
+            .use_case()
+            .with_cache(Arc::new(FakeCache::default()), signatures(b"v1"));
+
+        let first = use_case.execute(path()).unwrap();
+        let second = use_case.execute(path()).unwrap();
+
+        assert!(!first.cached);
+        assert!(second.cached);
+        assert_eq!(second.verdict, Verdict::Clean);
+        assert_eq!(second.sha256, first.sha256);
+        assert_eq!(second.size, 3);
+        assert_eq!(fixture.reads(), 1);
+        assert_eq!(fixture.scans(), 1);
+    }
+
+    #[test]
+    fn a_changed_file_is_scanned_again() {
+        let fixture = Fixture::clean().with_identity(identity());
+        let use_case = fixture
+            .use_case()
+            .with_cache(Arc::new(FakeCache::default()), signatures(b"v1"));
+        use_case.execute(path()).unwrap();
+
+        // Same size and write time: only the change counter differs.
+        fixture.set_identity(FileIdentity {
+            usn: 8,
+            ..identity()
+        });
+        let report = use_case.execute(path()).unwrap();
+
+        assert!(!report.cached);
+        assert_eq!(fixture.scans(), 2);
+    }
+
+    #[test]
+    fn new_signatures_invalidate_the_cache() {
+        let fixture = Fixture::clean().with_identity(identity());
+        let cache = Arc::new(FakeCache::default());
+        fixture
+            .use_case()
+            .with_cache(cache.clone(), signatures(b"v1"))
+            .execute(path())
+            .unwrap();
+
+        let report = fixture
+            .use_case()
+            .with_cache(cache, signatures(b"v2"))
+            .execute(path())
+            .unwrap();
+
+        assert!(!report.cached);
+        assert_eq!(fixture.scans(), 2);
+    }
+
+    #[test]
+    fn a_malicious_file_is_never_cached() {
+        let fixture = Fixture::new(Ok(vec![rule_detection()])).with_identity(identity());
+        let use_case = fixture
+            .use_case()
+            .with_cache(Arc::new(FakeCache::default()), signatures(b"v1"));
+
+        use_case.execute(path()).unwrap();
+        let second = use_case.execute(path()).unwrap();
+
+        assert!(second.verdict.is_malicious());
+        assert!(!second.cached);
+        assert_eq!(fixture.scans(), 2);
+    }
+
+    #[test]
+    fn a_file_without_identity_is_always_scanned() {
+        let fixture = Fixture::clean();
+        let use_case = fixture
+            .use_case()
+            .with_cache(Arc::new(FakeCache::default()), signatures(b"v1"));
+
+        use_case.execute(path()).unwrap();
+        let second = use_case.execute(path()).unwrap();
+
+        assert!(!second.cached);
+        assert_eq!(fixture.scans(), 2);
+    }
+
+    #[test]
+    fn a_failing_cache_does_not_stop_the_scan() {
+        let fixture = Fixture::clean().with_identity(identity());
+        let cache = Arc::new(FakeCache {
+            failing: true,
+            ..FakeCache::default()
+        });
+        let use_case = fixture.use_case().with_cache(cache, signatures(b"v1"));
+
+        let report = use_case.execute(path()).unwrap();
+
+        assert_eq!(report.verdict, Verdict::Clean);
+        assert!(!report.cached);
+    }
+
+    #[test]
+    fn the_signature_fingerprint_depends_on_content_and_boundaries() {
+        let base = signature_set_id([b"ab".as_slice(), b"c".as_slice()]);
+
+        assert_eq!(base, signature_set_id([b"ab".as_slice(), b"c".as_slice()]));
+        assert_ne!(base, signature_set_id([b"a".as_slice(), b"bc".as_slice()]));
+        assert_ne!(base, signature_set_id([b"abc".as_slice()]));
+        assert_ne!(base, signature_set_id([b"ab".as_slice(), b"d".as_slice()]));
     }
 }

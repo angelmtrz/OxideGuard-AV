@@ -13,6 +13,9 @@ subcarpetas. No sigue enlaces simbolicos ni uniones.
   --hashes <ARCHIVO>   Lista de malware conocido: una linea por hash, con el
                        formato <sha256> <nombre de la amenaza>
   --max-size-mb <N>    No analizar archivos de mas de N MB (por defecto 100)
+  --cache <ARCHIVO>    Recordar en este archivo los archivos limpios, para no
+                       volver a analizarlos mientras no cambien ni cambien las
+                       reglas. Se crea si no existe.
   --quiet              No mostrar los archivos omitidos
 
 check-rules: comprueba que las reglas compilan y muestra cuantas son.
@@ -47,6 +50,8 @@ pub struct ScanOptions {
     pub hashes: Option<PathBuf>,
     /// Size limit per file, in bytes.
     pub max_size: u64,
+    /// Clean-file cache database, if one is wanted.
+    pub cache: Option<PathBuf>,
     pub quiet: bool,
 }
 
@@ -79,6 +84,7 @@ fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
     let mut rules = None;
     let mut hashes = None;
     let mut max_size_mb = DEFAULT_MAX_SIZE_MB;
+    let mut cache = None;
     let mut quiet = false;
 
     while let Some(arg) = args.next() {
@@ -86,6 +92,7 @@ fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
             Some("--help" | "-h") => return Ok(Command::Help),
             Some("--rules") => rules = Some(PathBuf::from(value(args, "--rules")?)),
             Some("--hashes") => hashes = Some(PathBuf::from(value(args, "--hashes")?)),
+            Some("--cache") => cache = Some(PathBuf::from(value(args, "--cache")?)),
             Some("--max-size-mb") => {
                 max_size_mb = value(args, "--max-size-mb")?
                     .to_str()
@@ -107,6 +114,7 @@ fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
         rules: rules.ok_or("falta --rules con las reglas YARA")?,
         hashes,
         max_size: max_size_mb.saturating_mul(1024 * 1024),
+        cache,
         quiet,
     }))
 }
@@ -154,6 +162,7 @@ mod tests {
                 rules: PathBuf::from("rules"),
                 hashes: None,
                 max_size: 100 * 1024 * 1024,
+                cache: None,
                 quiet: false,
             })
         );
@@ -168,6 +177,8 @@ mod tests {
             "5",
             "--hashes",
             "hashes.txt",
+            "--cache",
+            "cache.db",
             "--rules",
             "rules",
             "target",
@@ -181,6 +192,7 @@ mod tests {
                 rules: PathBuf::from("rules"),
                 hashes: Some(PathBuf::from("hashes.txt")),
                 max_size: 5 * 1024 * 1024,
+                cache: Some(PathBuf::from("cache.db")),
                 quiet: true,
             })
         );

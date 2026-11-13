@@ -10,6 +10,7 @@ publish.workspace = true
 og-application.workspace = true
 og-domain.workspace = true
 og-infra-fs.workspace = true
+og-infra-sqlite.workspace = true
 og-infra-yara.workspace = true
 
 [lints]

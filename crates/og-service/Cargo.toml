@@ -1,0 +1,16 @@
+[package]
+name = "og-service"
+description = "OxideGuard AV background service."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+og-infra-sqlite.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+
+[lints]
+workspace = true

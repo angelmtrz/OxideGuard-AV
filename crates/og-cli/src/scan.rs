@@ -3,9 +3,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use og_application::{ScanFile, ScanFileError};
+use og_application::{ScanFile, ScanFileError, signature_set_id};
 use og_domain::{ReadError, ScanError};
 use og_infra_fs::{FsFileReader, MemoryHashBlocklist, WalkEvent, load_rule_sources, walk_files};
+use og_infra_sqlite::SqliteCleanCache;
 use og_infra_yara::YaraEngine;
 
 use crate::EXIT_ERROR;
@@ -19,6 +20,8 @@ struct Summary {
     scanned: u64,
     threats: u64,
     skipped: u64,
+    /// Files, among the scanned ones, whose verdict came from the cache.
+    cached: u64,
 }
 
 /// Runs the scan and prints the results.
@@ -46,6 +49,7 @@ pub fn run(options: &ScanOptions) -> ExitCode {
         WalkEvent::File(path) => match scan_file.execute(path) {
             Ok(report) => {
                 summary.scanned += 1;
+                summary.cached += u64::from(report.cached);
                 if let Some(threat) = report.verdict.threat_name() {
                     summary.threats += 1;
                     println!("AMENAZA\t{threat}\t{}\t{}", report.sha256, path.display());
@@ -60,10 +64,11 @@ pub fn run(options: &ScanOptions) -> ExitCode {
     });
 
     println!(
-        "Analizados: {}  Amenazas: {}  Omitidos: {}  Tiempo: {:.1} s",
+        "Analizados: {}  Amenazas: {}  Omitidos: {}  En cache: {}  Tiempo: {:.1} s",
         summary.scanned,
         summary.threats,
         summary.skipped,
+        summary.cached,
         started.elapsed().as_secs_f64()
     );
 
@@ -81,16 +86,44 @@ fn build_scanner(options: &ScanOptions) -> Result<ScanFile, String> {
     let engine = YaraEngine::from_sources(sources.iter().map(|source| source.text.as_str()))
         .map_err(|error| format!("las reglas YARA no compilan\n{error}"))?;
 
-    let blocklist = match &options.hashes {
-        Some(path) => MemoryHashBlocklist::load(path).map_err(|error| error.to_string())?,
-        None => MemoryHashBlocklist::default(),
+    let hash_list = match &options.hashes {
+        Some(path) => {
+            std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?
+        }
+        None => String::new(),
     };
+    let blocklist = MemoryHashBlocklist::parse(&hash_list).map_err(|error| error.to_string())?;
 
-    Ok(ScanFile::new(
+    let scan_file = ScanFile::new(
         Arc::new(FsFileReader::new(options.max_size)),
         Arc::new(blocklist),
         Arc::new(engine),
-    ))
+    );
+
+    let Some(cache_path) = &options.cache else {
+        return Ok(scan_file);
+    };
+
+    // The fingerprint covers everything that can change a verdict, so a
+    // verdict cached with other rules or another hash list is not reused.
+    let signatures = signature_set_id(
+        sources
+            .iter()
+            .map(|source| source.text.as_bytes())
+            .chain([hash_list.as_bytes()]),
+    );
+    let opened = SqliteCleanCache::open(cache_path)
+        .map_err(|error| format!("{}: {error}", cache_path.display()))?;
+    if opened.recreated && !options.quiet {
+        eprintln!(
+            "og-cli: la cache {} no se podia usar y se ha creado de nuevo",
+            cache_path.display()
+        );
+    }
+    // Entries of other signature sets can never match again.
+    let _ = opened.cache.purge_stale(&signatures);
+
+    Ok(scan_file.with_cache(Arc::new(opened.cache), signatures))
 }
 
 fn skip(summary: &mut Summary, options: &ScanOptions, path: &Path, reason: &str) {

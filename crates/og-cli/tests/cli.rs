@@ -287,6 +287,149 @@ fn a_malformed_hash_list_exits_with_2() {
     assert!(run.stderr.contains("line 1"));
 }
 
+/// The cache needs a file system that identifies file versions (NTFS), so
+/// these tests only apply on Windows.
+#[cfg(windows)]
+mod cache {
+    use super::*;
+
+    fn cache_arg(fixture: &Fixture) -> String {
+        fixture
+            .support
+            .path()
+            .join("cache.db")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn unchanged_clean_files_come_from_the_cache_on_the_second_scan() {
+        let fixture = Fixture::new();
+        fixture.target.write("a.txt", b"nothing to see");
+        fixture.target.write("sub/b.txt", b"here either");
+        let cache = cache_arg(&fixture);
+
+        let first = fixture.scan(&["--cache", &cache]);
+        let second = fixture.scan(&["--cache", &cache]);
+
+        assert_eq!(first.code, 0, "{}", first.stderr);
+        assert!(
+            first
+                .stdout
+                .contains("Analizados: 2  Amenazas: 0  Omitidos: 0  En cache: 0")
+        );
+        assert_eq!(second.code, 0, "{}", second.stderr);
+        assert!(
+            second
+                .stdout
+                .contains("Analizados: 2  Amenazas: 0  Omitidos: 0  En cache: 2")
+        );
+    }
+
+    /// A file found clean and later replaced by malware must be detected,
+    /// even when its size and date are put back.
+    #[test]
+    fn a_cached_file_that_becomes_malicious_is_detected() {
+        let fixture = Fixture::new();
+        let clean = format!("{}-padding", "x".repeat(MARKER.len()));
+        let path = fixture.target.write("document.txt", clean.as_bytes());
+        let original_time = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = cache_arg(&fixture);
+        assert_eq!(fixture.scan(&["--cache", &cache]).code, 0);
+
+        let infected = format!("{MARKER}-padding");
+        assert_eq!(infected.len(), clean.len());
+        fs::write(&path, infected.as_bytes()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original_time)
+            .unwrap();
+        let run = fixture.scan(&["--cache", &cache]);
+
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert!(run.stdout.contains("Amenazas: 1  Omitidos: 0  En cache: 0"));
+    }
+
+    #[test]
+    fn new_rules_are_applied_to_files_cached_with_the_old_ones() {
+        let fixture = Fixture::new();
+        fixture
+            .target
+            .write("a.txt", b"contains a NEW-PATTERN inside");
+        let cache = cache_arg(&fixture);
+        assert_eq!(fixture.scan(&["--cache", &cache]).code, 0);
+
+        let new_rules = fixture.support.write(
+            "new.yar",
+            br#"rule New_Threat { strings: $a = "NEW-PATTERN" condition: $a }"#,
+        );
+        let run = cli(&[
+            "scan",
+            fixture.target.path().to_str().unwrap(),
+            "--rules",
+            new_rules.to_str().unwrap(),
+            "--cache",
+            &cache,
+        ]);
+
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert!(run.stdout.contains("AMENAZA\tNew_Threat\t"));
+    }
+
+    #[test]
+    fn a_new_hash_list_is_applied_to_files_cached_without_it() {
+        let fixture = Fixture::new();
+        fixture.target.write("abc.txt", b"abc");
+        let cache = cache_arg(&fixture);
+        assert_eq!(fixture.scan(&["--cache", &cache]).code, 0);
+
+        let hashes = fixture.support.write(
+            "hashes.txt",
+            format!("{ABC_SHA256} Known.Test.Malware\n").as_bytes(),
+        );
+        let run = fixture.scan(&["--cache", &cache, "--hashes", hashes.to_str().unwrap()]);
+
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert!(run.stdout.contains("AMENAZA\tKnown.Test.Malware\t"));
+    }
+
+    #[test]
+    fn a_malicious_file_is_reported_on_every_scan() {
+        let fixture = Fixture::new();
+        fixture.target.write("sample.bin", MARKER.as_bytes());
+        let cache = cache_arg(&fixture);
+
+        let first = fixture.scan(&["--cache", &cache]);
+        let second = fixture.scan(&["--cache", &cache]);
+
+        assert_eq!(first.code, 1);
+        assert_eq!(second.code, 1);
+        assert!(
+            second
+                .stdout
+                .contains("Amenazas: 1  Omitidos: 0  En cache: 0")
+        );
+    }
+
+    #[test]
+    fn a_damaged_cache_file_is_replaced_and_the_scan_runs() {
+        let fixture = Fixture::new();
+        fixture.target.write("a.txt", b"nothing to see");
+        let cache = fixture
+            .support
+            .write("cache.db", &b"not a database".repeat(300));
+
+        let run = fixture.scan(&["--cache", cache.to_str().unwrap()]);
+
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(run.stdout.contains("Analizados: 1  Amenazas: 0"));
+        assert!(run.stderr.contains("se ha creado de nuevo"));
+    }
+}
+
 #[test]
 fn check_rules_counts_valid_rules_and_exits_with_0() {
     let fixture = Fixture::new();

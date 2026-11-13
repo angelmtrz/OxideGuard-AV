@@ -32,10 +32,40 @@ impl fmt::Display for ReadError {
 
 impl Error for ReadError {}
 
-/// Port that provides the content of a file to scan.
+/// What identifies one version of a file's content without reading it.
+///
+/// Two observations of a file with equal identities have the same content.
+/// The path is deliberately absent: it changes when a file is renamed or
+/// moved, while the content does not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    /// Identifier of the volume, unique on the machine.
+    pub volume: String,
+    /// Identifier of the file within its volume.
+    pub file_id: u64,
+    pub size: u64,
+    /// Last write time, in the file system's own units.
+    pub last_write_time: u64,
+    /// Change counter kept by the file system. Unlike the write time, a
+    /// program cannot set it back after modifying the file.
+    pub usn: i64,
+}
+
+/// A file that has been opened for scanning.
+pub trait OpenedFile {
+    /// `None` when the file system cannot identify the content reliably, in
+    /// which case the file must be scanned every time.
+    fn identity(&self) -> Option<&FileIdentity>;
+
+    /// Reads the whole content.
+    fn read(self: Box<Self>) -> Result<Vec<u8>, ReadError>;
+}
+
+/// Port that gives access to the files to scan.
 ///
 /// The command-line scanner reads from disk; the real-time service will get
 /// the content from the driver instead.
 pub trait FileReader: Send + Sync {
-    fn read(&self, path: &Path) -> Result<Vec<u8>, ReadError>;
+    /// Opens the file and checks that it can be scanned, without reading it.
+    fn open(&self, path: &Path) -> Result<Box<dyn OpenedFile>, ReadError>;
 }
