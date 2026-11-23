@@ -98,12 +98,15 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
     ",
+    // Version 2: event details are free text, not JSON.
+    "ALTER TABLE event_log RENAME COLUMN details_json TO details;",
 ];
 
 /// The durable database: quarantine, events, exclusions, licence, settings.
 ///
-/// For now it only creates and upgrades the schema; the repositories that
-/// read and write each table arrive with the stories that need them.
+/// It implements the domain ports for the event history, the exclusions and
+/// the quarantine record. They share one connection, which is what lets a
+/// change and its event be written in a single transaction.
 pub struct StateDb {
     connection: Mutex<Connection>,
 }
@@ -125,7 +128,7 @@ impl StateDb {
         connection::schema_version(&self.lock())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         // A poisoned lock only means another thread panicked while holding
         // it; the connection itself is still usable.
         self.connection

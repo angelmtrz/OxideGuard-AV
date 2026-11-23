@@ -469,3 +469,231 @@ fn help_exits_with_0() {
     assert_eq!(run.code, 0);
     assert!(run.stdout.contains("Codigos de salida"));
 }
+
+/// Acceptance tests for HU-09 (history), HU-10 (exclusions) and HU-11
+/// (quarantine), using a data folder of their own.
+mod data_folder {
+    use super::*;
+
+    impl Fixture {
+        fn data_dir(&self) -> String {
+            self.support
+                .path()
+                .join("data")
+                .to_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        /// Runs a command that takes the data folder.
+        fn manage(&self, args: &[&str]) -> Run {
+            let data_dir = self.data_dir();
+            let mut all = args.to_vec();
+            all.extend(["--data-dir", data_dir.as_str()]);
+            cli(&all)
+        }
+
+        fn scan_with_data(&self, extra: &[&str]) -> Run {
+            let data_dir = self.data_dir();
+            let mut all = vec!["--data-dir", data_dir.as_str()];
+            all.extend(extra);
+            self.scan(&all)
+        }
+
+        /// Files in the vault, without the key.
+        fn vault_copies(&self) -> Vec<PathBuf> {
+            let vault = self.support.path().join("data").join("quarantine");
+            fs::read_dir(vault).map_or(Vec::new(), |entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| !path.ends_with("vault.key"))
+                    .collect()
+            })
+        }
+    }
+
+    fn malicious() -> Vec<u8> {
+        format!("header {MARKER} trailer").into_bytes()
+    }
+
+    #[test]
+    fn a_threat_is_quarantined_and_the_original_disappears() {
+        let fixture = Fixture::new();
+        let threat = fixture.target.write("downloads/evil.bin", &malicious());
+        fixture.target.write("clean.txt", b"nothing");
+
+        let run = fixture.scan_with_data(&["--quarantine"]);
+
+        assert_eq!(run.code, 1, "{}", run.stderr);
+        assert!(run.stdout.contains("AMENAZA\tOxideGuard_Test_Threat"));
+        assert!(run.stdout.contains("CUARENTENA\t1\t"), "{}", run.stdout);
+        assert!(!threat.exists());
+        assert!(fixture.target.path().join("clean.txt").exists());
+
+        let copies = fixture.vault_copies();
+        assert_eq!(copies.len(), 1);
+        let stored = fs::read(&copies[0]).unwrap();
+        assert!(!stored.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
+
+        let list = fixture.manage(&["quarantine", "list"]);
+        assert_eq!(list.code, 0, "{}", list.stderr);
+        assert!(
+            list.stdout.starts_with("1\tquarantined\t"),
+            "{}",
+            list.stdout
+        );
+        assert!(list.stdout.contains("evil.bin"));
+    }
+
+    #[test]
+    fn deleting_a_quarantined_file_empties_the_vault() {
+        let fixture = Fixture::new();
+        fixture.target.write("evil.bin", &malicious());
+        fixture.scan_with_data(&["--quarantine"]);
+
+        let delete = fixture.manage(&["quarantine", "delete", "1"]);
+        let again = fixture.manage(&["quarantine", "delete", "1"]);
+
+        assert_eq!(delete.code, 0, "{}", delete.stderr);
+        assert!(fixture.vault_copies().is_empty());
+        assert!(
+            fixture
+                .manage(&["quarantine", "list"])
+                .stdout
+                .starts_with("1\tdeleted\t")
+        );
+        assert_eq!(again.code, 2);
+        assert!(again.stderr.contains("ya no esta en cuarentena"));
+    }
+
+    #[test]
+    fn without_quarantine_the_threat_stays_and_is_recorded() {
+        let fixture = Fixture::new();
+        let threat = fixture.target.write("evil.bin", &malicious());
+
+        let run = fixture.scan_with_data(&[]);
+        let events = fixture.manage(&["events", "--kind", "detection"]);
+
+        assert_eq!(run.code, 1);
+        assert!(threat.exists());
+        assert!(fixture.vault_copies().is_empty());
+        assert!(
+            events
+                .stdout
+                .contains("\tdetection\thigh\tnone\tOxideGuard_Test_Threat\t"),
+            "{}",
+            events.stdout
+        );
+        assert!(
+            events.stdout.contains("Mostrados: 1 de 1"),
+            "{}",
+            events.stdout
+        );
+    }
+
+    #[test]
+    fn excluded_files_are_not_scanned_and_are_counted() {
+        let fixture = Fixture::new();
+        fixture.target.write("build/evil.bin", &malicious());
+        fixture.target.write("logs/app.log", &malicious());
+        let threat = fixture.target.write("other/evil.bin", &malicious());
+        let build = fixture.target.path().join("build");
+
+        let add_path = fixture.manage(&["exclusions", "add", "path", build.to_str().unwrap()]);
+        let add_extension = fixture.manage(&["exclusions", "add", "extension", ".LOG"]);
+        let run = fixture.scan_with_data(&["--quarantine"]);
+
+        assert_eq!(add_path.code, 0, "{}", add_path.stderr);
+        assert_eq!(add_extension.code, 0, "{}", add_extension.stderr);
+        assert_eq!(run.code, 1, "{}", run.stderr);
+        assert!(
+            run.stdout
+                .contains("Analizados: 1  Amenazas: 1  Omitidos: 0  En cache: 0  Excluidos: 2"),
+            "{}",
+            run.stdout
+        );
+        assert!(run.stderr.contains("EXCLUIDO\tpath\t"));
+        assert!(run.stderr.contains("EXCLUIDO\textension\t"));
+        assert!(!threat.exists());
+        assert!(build.join("evil.bin").exists());
+    }
+
+    #[test]
+    fn exclusions_that_cover_too_much_are_refused() {
+        let fixture = Fixture::new();
+
+        for (kind, value) in [
+            ("path", r"C:\"),
+            ("path", r"C:\Windows"),
+            ("extension", "exe"),
+        ] {
+            let run = fixture.manage(&["exclusions", "add", kind, value]);
+
+            assert_eq!(run.code, 2, "{value}");
+            assert!(run.stderr.contains("demasiado amplia"), "{}", run.stderr);
+        }
+        assert_eq!(fixture.manage(&["exclusions", "list"]).stdout, "");
+    }
+
+    #[test]
+    fn every_exclusion_change_is_in_the_history() {
+        let fixture = Fixture::new();
+        fixture.manage(&[
+            "exclusions",
+            "add",
+            "extension",
+            "log",
+            "--note",
+            "registros",
+        ]);
+
+        let list = fixture.manage(&["exclusions", "list"]);
+        let remove = fixture.manage(&["exclusions", "remove", "1"]);
+        let events = fixture.manage(&["events", "--kind", "config"]);
+
+        assert!(
+            list.stdout.starts_with("1\textension\tlog\t"),
+            "{}",
+            list.stdout
+        );
+        assert!(list.stdout.contains("registros"));
+        assert_eq!(remove.code, 0, "{}", remove.stderr);
+        assert_eq!(fixture.manage(&["exclusions", "list"]).stdout, "");
+        let lines: Vec<&str> = events.stdout.lines().collect();
+        assert!(
+            lines[0].contains("\tconfig\twarning\texclusion_removed\t"),
+            "{}",
+            events.stdout
+        );
+        assert!(
+            lines[1].contains("\tconfig\twarning\texclusion_added\t"),
+            "{}",
+            events.stdout
+        );
+        assert!(lines[1].ends_with("extension: log"));
+    }
+
+    #[test]
+    fn the_history_is_exported_as_csv() {
+        let fixture = Fixture::new();
+        fixture.target.write("evil.bin", &malicious());
+        fixture.scan_with_data(&["--quarantine"]);
+        let csv = fixture.support.path().join("events.csv");
+
+        let export = fixture.manage(&["events", "--csv", csv.to_str().unwrap()]);
+        let filtered = fixture.manage(&["events", "--severity", "high", "--until", "2000-01-01"]);
+
+        assert_eq!(export.code, 0, "{}", export.stderr);
+        assert!(
+            export.stdout.contains("2 eventos exportados"),
+            "{}",
+            export.stdout
+        );
+        let content = fs::read_to_string(&csv).unwrap();
+        assert!(content.starts_with("\u{feff}id,occurred_at,kind,severity,"));
+        assert!(content.contains(",detection,high,"));
+        assert!(content.contains(",quarantined,"));
+        assert!(content.contains(",scan,info,"));
+        assert!(filtered.stdout.contains("Mostrados: 0 de 0"));
+    }
+}

@@ -5,11 +5,27 @@
 //! it and it can be tested in isolation.
 
 mod cache;
+mod event;
+mod exclusion;
 mod file;
 mod hash;
+mod quarantine;
 mod scan;
+mod time;
 
 pub use cache::{CacheError, CleanCache, SignatureSetId};
+pub use event::{
+    Event, EventData, EventFilter, EventId, EventKind, EventLog, EventPage, Severity, StoreError,
+};
+pub use exclusion::{
+    Exclusion, ExclusionError, ExclusionId, ExclusionKind, ExclusionListing, ExclusionSet,
+    ExclusionStore, NewExclusion, StoredExclusion,
+};
 pub use file::{FileIdentity, FileReader, OpenedFile, ReadError};
 pub use hash::{HashBlocklist, Sha256};
+pub use quarantine::{
+    IsolatedFile, NewQuarantineItem, QuarantineId, QuarantineItem, QuarantineStatus,
+    QuarantineStore, QuarantineVault, VaultError, is_system_path,
+};
 pub use scan::{Detection, ScanEngine, ScanError, Verdict};
+pub use time::Timestamp;

@@ -76,9 +76,11 @@ fn starts_creates_its_databases_and_stops_cleanly() {
     assert!(ready_after < Duration::from_secs(3), "{ready_after:?}");
     assert!(dir.0.join("state.db").is_file());
     assert!(dir.0.join("cache.db").is_file());
+    assert!(dir.0.join("quarantine").join("vault.key").is_file());
 
     let log = fs::read_to_string(dir.0.join("service.log")).unwrap();
     assert!(log.contains("starting og-service"), "{log}");
+    assert!(log.contains("0 exclusions in force"), "{log}");
     assert!(log.contains("ready in "), "{log}");
     assert!(log.contains("stopped"), "{log}");
 }
@@ -122,6 +124,23 @@ fn a_damaged_state_database_stops_the_start_and_is_left_untouched() {
     assert_eq!(fs::read(dir.0.join("state.db")).unwrap(), garbage);
     let log = fs::read_to_string(dir.0.join("service.log")).unwrap();
     assert!(log.contains("state.db"), "{log}");
+}
+
+/// Replacing the key would make every quarantined file unrecoverable, so a
+/// damaged one stops the start instead.
+#[test]
+fn a_damaged_vault_key_stops_the_start_and_is_left_untouched() {
+    let dir = TestDir::new("bad-key");
+    fs::create_dir_all(dir.0.join("quarantine")).unwrap();
+    let key = dir.0.join("quarantine").join("vault.key");
+    fs::write(&key, b"short").unwrap();
+
+    let run = run_console(&dir);
+
+    assert_ne!(run.code, 0);
+    assert!(run.ready_after.is_none());
+    assert!(run.stderr.contains("cuarentena"), "{}", run.stderr);
+    assert_eq!(fs::read(&key).unwrap(), b"short");
 }
 
 #[test]

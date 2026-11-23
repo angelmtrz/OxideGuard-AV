@@ -3,14 +3,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use og_application::{ScanFile, ScanFileError, signature_set_id};
-use og_domain::{ReadError, ScanError};
+use og_application::{
+    FileReport, ManageExclusions, QuarantineError, QuarantineFile, QuarantineRequest, ScanFile,
+    ScanFileError, SharedExclusions, detection_event, signature_set_id,
+};
+use og_domain::{EventData, EventKind, EventLog, ReadError, ScanError, Severity, VaultError};
 use og_infra_fs::{FsFileReader, MemoryHashBlocklist, WalkEvent, load_rule_sources, walk_files};
-use og_infra_sqlite::SqliteCleanCache;
+use og_infra_sqlite::{SqliteCleanCache, StateDb};
 use og_infra_yara::YaraEngine;
 
 use crate::EXIT_ERROR;
 use crate::args::ScanOptions;
+use crate::data::{now, open_state, open_vault};
 
 /// Exit code when at least one threat was found.
 const EXIT_THREATS: u8 = 1;
@@ -22,6 +26,14 @@ struct Summary {
     skipped: u64,
     /// Files, among the scanned ones, whose verdict came from the cache.
     cached: u64,
+    excluded: u64,
+    quarantined: u64,
+}
+
+/// What the scan does with the data folder, when one is given.
+struct Store {
+    state: Arc<StateDb>,
+    quarantine: Option<QuarantineFile>,
 }
 
 /// Runs the scan and prints the results.
@@ -29,8 +41,8 @@ struct Summary {
 /// Threats go to standard output, one per line and tab-separated, so scripts
 /// can read them. Skipped files and errors go to standard error.
 pub fn run(options: &ScanOptions) -> ExitCode {
-    let scan_file = match build_scanner(options) {
-        Ok(scan_file) => scan_file,
+    let (scan_file, store) = match build(options) {
+        Ok(built) => built,
         Err(message) => {
             eprintln!("og-cli: {message}");
             return ExitCode::from(EXIT_ERROR);
@@ -41,18 +53,33 @@ pub fn run(options: &ScanOptions) -> ExitCode {
         eprintln!("og-cli: {}: {error}", options.target.display());
         return ExitCode::from(EXIT_ERROR);
     }
+    // Exclusions by location compare absolute paths. This does not resolve
+    // links: the walk still refuses to follow them.
+    let target = match std::path::absolute(&options.target) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("og-cli: {}: {error}", options.target.display());
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
 
     let started = Instant::now();
     let mut summary = Summary::default();
 
-    walk_files(&options.target, &mut |event| match event {
+    walk_files(&target, &mut |event| match event {
         WalkEvent::File(path) => match scan_file.execute(path) {
             Ok(report) => {
                 summary.scanned += 1;
                 summary.cached += u64::from(report.cached);
-                if let Some(threat) = report.verdict.threat_name() {
+                if report.verdict.is_malicious() {
                     summary.threats += 1;
-                    println!("AMENAZA\t{threat}\t{}\t{}", report.sha256, path.display());
+                    handle_threat(&report, path, store.as_ref(), &mut summary);
+                }
+            }
+            Err(ScanFileError::Excluded(kind)) => {
+                summary.excluded += 1;
+                if !options.quiet {
+                    eprintln!("EXCLUIDO\t{}\t{}", kind.as_str(), path.display());
                 }
             }
             Err(error) => skip(&mut summary, options, path, &skip_reason(&error)),
@@ -63,14 +90,22 @@ pub fn run(options: &ScanOptions) -> ExitCode {
         WalkEvent::Error { path, message } => skip(&mut summary, options, path, &message),
     });
 
-    println!(
-        "Analizados: {}  Amenazas: {}  Omitidos: {}  En cache: {}  Tiempo: {:.1} s",
-        summary.scanned,
-        summary.threats,
-        summary.skipped,
-        summary.cached,
-        started.elapsed().as_secs_f64()
+    let line = format!(
+        "Analizados: {}  Amenazas: {}  Omitidos: {}  En cache: {}  Excluidos: {}",
+        summary.scanned, summary.threats, summary.skipped, summary.cached, summary.excluded
     );
+    if let Some(store) = &store {
+        let event = EventData {
+            file_path: Some(target.display().to_string()),
+            action: Some("scan_finished".to_owned()),
+            details: Some(format!("{line}  En cuarentena: {}", summary.quarantined)),
+            ..EventData::new(now(), EventKind::Scan, Severity::Info)
+        };
+        if let Err(error) = store.state.record(&event) {
+            eprintln!("og-cli: no se pudo registrar el analisis: {error}");
+        }
+    }
+    println!("{line}  Tiempo: {:.1} s", started.elapsed().as_secs_f64());
 
     if summary.threats > 0 {
         ExitCode::from(EXIT_THREATS)
@@ -79,9 +114,69 @@ pub fn run(options: &ScanOptions) -> ExitCode {
     }
 }
 
+fn handle_threat(report: &FileReport, path: &Path, store: Option<&Store>, summary: &mut Summary) {
+    let threat = report.verdict.threat_name().unwrap_or_default();
+    println!("AMENAZA\t{threat}\t{}\t{}", report.sha256, path.display());
+
+    let Some(store) = store else {
+        return;
+    };
+    let Some(quarantine) = &store.quarantine else {
+        // Recorded so the history shows it, even though nothing was done.
+        let event = detection_event(path, &report.sha256, threat, "none", now());
+        if let Err(error) = store.state.record(&event) {
+            eprintln!("og-cli: no se pudo registrar la deteccion: {error}");
+        }
+        return;
+    };
+
+    let request = QuarantineRequest {
+        path,
+        sha256: &report.sha256,
+        threat_name: threat,
+        // The command line has no way to ask for confirmation (AM-12).
+        allow_system_path: false,
+        at: now(),
+    };
+    match quarantine.execute(request) {
+        Ok(id) => {
+            summary.quarantined += 1;
+            println!("CUARENTENA\t{}\t{}", id.0, path.display());
+        }
+        Err(error) => {
+            let reason = quarantine_failure(&error);
+            eprintln!("NO AISLADO\t{reason}\t{}", path.display());
+            // A refused system file never reached the store, so its
+            // detection is recorded here. Other failures record their own.
+            if matches!(error, QuarantineError::SystemPath) {
+                let event = detection_event(path, &report.sha256, threat, "none", now());
+                let event = EventData {
+                    details: Some(reason),
+                    ..event
+                };
+                let _ = store.state.record(&event);
+            }
+        }
+    }
+}
+
+fn quarantine_failure(error: &QuarantineError) -> String {
+    match error {
+        QuarantineError::SystemPath => {
+            "esta en la carpeta Windows; no se aisla sin confirmacion".to_owned()
+        }
+        QuarantineError::Vault(VaultError::Changed) => {
+            "el archivo cambio despues de analizarlo".to_owned()
+        }
+        QuarantineError::Vault(VaultError::NotRegularFile) => "no es un archivo normal".to_owned(),
+        QuarantineError::Vault(error) => error.to_string(),
+        QuarantineError::Store(error) => error.to_string(),
+    }
+}
+
 /// Loads the signatures and assembles the use case. The error is a message
 /// for the user.
-fn build_scanner(options: &ScanOptions) -> Result<ScanFile, String> {
+fn build(options: &ScanOptions) -> Result<(ScanFile, Option<Store>), String> {
     let sources = load_rule_sources(&options.rules).map_err(|error| error.to_string())?;
     let engine = YaraEngine::from_sources(sources.iter().map(|source| source.text.as_str()))
         .map_err(|error| format!("las reglas YARA no compilan\n{error}"))?;
@@ -94,14 +189,39 @@ fn build_scanner(options: &ScanOptions) -> Result<ScanFile, String> {
     };
     let blocklist = MemoryHashBlocklist::parse(&hash_list).map_err(|error| error.to_string())?;
 
-    let scan_file = ScanFile::new(
+    let mut scan_file = ScanFile::new(
         Arc::new(FsFileReader::new(options.max_size)),
         Arc::new(blocklist),
         Arc::new(engine),
     );
 
+    let store = match &options.data_dir {
+        Some(data_dir) => {
+            let state = open_state(data_dir)?;
+            let exclusions = SharedExclusions::default();
+            let manage = ManageExclusions::new(state.clone(), exclusions.clone())
+                .map_err(|error| error.to_string())?;
+            let rejected = manage.list().map_err(|error| error.to_string())?.rejected;
+            if rejected > 0 {
+                eprintln!(
+                    "og-cli: AVISO: {rejected} exclusiones guardadas no son validas y se ignoran"
+                );
+            }
+            scan_file = scan_file.with_exclusions(exclusions);
+
+            let quarantine = if options.quarantine {
+                let vault = open_vault(data_dir)?;
+                Some(QuarantineFile::new(vault, state.clone()))
+            } else {
+                None
+            };
+            Some(Store { state, quarantine })
+        }
+        None => None,
+    };
+
     let Some(cache_path) = &options.cache else {
-        return Ok(scan_file);
+        return Ok((scan_file, store));
     };
 
     // The fingerprint covers everything that can change a verdict, so a
@@ -123,7 +243,10 @@ fn build_scanner(options: &ScanOptions) -> Result<ScanFile, String> {
     // Entries of other signature sets can never match again.
     let _ = opened.cache.purge_stale(&signatures);
 
-    Ok(scan_file.with_cache(Arc::new(opened.cache), signatures))
+    Ok((
+        scan_file.with_cache(Arc::new(opened.cache), signatures),
+        store,
+    ))
 }
 
 fn skip(summary: &mut Summary, options: &ScanOptions, path: &Path, reason: &str) {
@@ -145,5 +268,6 @@ fn skip_reason(error: &ScanFileError) -> String {
         ScanFileError::Read(ReadError::Io(message)) => message.clone(),
         ScanFileError::Scan(ScanError::Timeout) => "tiempo de analisis agotado".to_owned(),
         ScanFileError::Scan(ScanError::Engine(message)) => message.clone(),
+        ScanFileError::Excluded(kind) => format!("excluido por {}", kind.as_str()),
     }
 }

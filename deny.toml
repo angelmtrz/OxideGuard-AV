@@ -8,6 +8,7 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "Timing side channel in RSA private-key operations. yara-x only verifies Authenticode signatures with public keys, so no private key is ever handled." },
     { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained. yara-x uses it to serialize compiled rules; OxideGuard compiles rules from signed sources and never loads serialized rules from an untrusted origin." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no replacement yet. It is only a build dependency of yara-x-proto, used to generate code at compile time; it is not part of the shipped binaries." },
 ]
 
 [licenses]

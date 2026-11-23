@@ -4,10 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use og_domain::{
-    CleanCache, Detection, FileReader, HashBlocklist, ReadError, ScanEngine, ScanError, Sha256,
-    SignatureSetId, Verdict,
+    CleanCache, Detection, ExclusionKind, FileReader, HashBlocklist, ReadError, ScanEngine,
+    ScanError, Sha256, SignatureSetId, Verdict,
 };
 use sha2::Digest;
+
+use crate::exclusions::SharedExclusions;
 
 /// Result of scanning one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,9 @@ pub struct FileReport {
 pub enum ScanFileError {
     Read(ReadError),
     Scan(ScanError),
+    /// The user chose not to scan it (RF-08), with the kind of exclusion
+    /// that covers it.
+    Excluded(ExclusionKind),
 }
 
 impl fmt::Display for ScanFileError {
@@ -32,6 +37,7 @@ impl fmt::Display for ScanFileError {
         match self {
             ScanFileError::Read(error) => error.fmt(f),
             ScanFileError::Scan(error) => error.fmt(f),
+            ScanFileError::Excluded(kind) => write!(f, "excluded by {}", kind.as_str()),
         }
     }
 }
@@ -78,6 +84,7 @@ pub struct ScanFile {
     blocklist: Arc<dyn HashBlocklist>,
     engine: Arc<dyn ScanEngine>,
     cache: Option<Cache>,
+    exclusions: Option<SharedExclusions>,
 }
 
 impl ScanFile {
@@ -91,7 +98,18 @@ impl ScanFile {
             blocklist,
             engine,
             cache: None,
+            exclusions: None,
         }
+    }
+
+    /// Makes the scan skip what the user excluded. The exclusions are read
+    /// again for each file, so a change applies from the next file on.
+    ///
+    /// For exclusions by location, the paths given to [`ScanFile::execute`]
+    /// must be absolute.
+    pub fn with_exclusions(mut self, exclusions: SharedExclusions) -> Self {
+        self.exclusions = Some(exclusions);
+        self
     }
 
     /// Enables the clean-file cache. `signatures` must identify the rules and
@@ -102,6 +120,11 @@ impl ScanFile {
     }
 
     pub fn execute(&self, path: &Path) -> Result<FileReport, ScanFileError> {
+        let exclusions = self.exclusions.as_ref().map(SharedExclusions::current);
+        if let Some(kind) = exclusions.as_ref().and_then(|set| set.excludes_file(path)) {
+            return Err(ScanFileError::Excluded(kind));
+        }
+
         let file = self.reader.open(path)?;
         // Taken before reading: if the file changes while it is being read,
         // the stored identity is the older one and simply never matches again.
@@ -121,6 +144,12 @@ impl ScanFile {
 
         let data = file.read()?;
         let sha256 = Sha256::from_bytes(sha2::Sha256::digest(&data).into());
+
+        // An excluded hash gets no verdict, so it is not remembered as clean
+        // either: removing the exclusion makes the file be scanned again.
+        if exclusions.is_some_and(|set| set.excludes_hash(&sha256)) {
+            return Err(ScanFileError::Excluded(ExclusionKind::Hash));
+        }
 
         // A known hash is conclusive, so the slower rule scan is skipped.
         let detections = match self.blocklist.lookup(&sha256) {
@@ -148,7 +177,7 @@ impl ScanFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use og_domain::{CacheError, FileIdentity, OpenedFile};
+    use og_domain::{CacheError, Exclusion, ExclusionSet, FileIdentity, OpenedFile};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -499,6 +528,81 @@ mod tests {
 
         assert_eq!(report.verdict, Verdict::Clean);
         assert!(!report.cached);
+    }
+
+    fn exclusions(kind: ExclusionKind, value: &str) -> SharedExclusions {
+        let shared = SharedExclusions::default();
+        shared.replace(ExclusionSet::new(&[Exclusion::new(kind, value).unwrap()]));
+        shared
+    }
+
+    #[test]
+    fn a_file_in_an_excluded_folder_is_not_even_opened() {
+        let fixture = Fixture::new(Ok(vec![rule_detection()]));
+        let use_case = fixture
+            .use_case()
+            .with_exclusions(exclusions(ExclusionKind::Path, r"C:\data\build"));
+
+        let excluded = use_case.execute(Path::new(r"C:\data\build\sample.bin"));
+        let scanned = use_case.execute(Path::new(r"C:\data\sample.bin"));
+
+        assert_eq!(excluded, Err(ScanFileError::Excluded(ExclusionKind::Path)));
+        assert!(scanned.unwrap().verdict.is_malicious());
+        assert_eq!(fixture.reads(), 1);
+    }
+
+    #[test]
+    fn a_file_with_an_excluded_extension_is_not_scanned() {
+        let fixture = Fixture::new(Ok(vec![rule_detection()]));
+        let use_case = fixture
+            .use_case()
+            .with_exclusions(exclusions(ExclusionKind::Extension, "log"));
+
+        let result = use_case.execute(Path::new(r"C:\data\app.log"));
+
+        assert_eq!(
+            result,
+            Err(ScanFileError::Excluded(ExclusionKind::Extension))
+        );
+        assert_eq!(fixture.scans(), 0);
+    }
+
+    #[test]
+    fn a_file_with_an_excluded_hash_gets_no_verdict_and_is_not_cached() {
+        let fixture = Fixture::new(Ok(vec![rule_detection()])).with_identity(identity());
+        let cache = Arc::new(FakeCache::default());
+        let use_case = fixture
+            .use_case()
+            .with_cache(cache.clone(), signatures(b"v1"))
+            .with_exclusions(exclusions(ExclusionKind::Hash, ABC_SHA256));
+
+        let result = use_case.execute(path());
+
+        assert_eq!(result, Err(ScanFileError::Excluded(ExclusionKind::Hash)));
+        assert_eq!(fixture.scans(), 0);
+        assert!(cache.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_exclusions_applies_to_the_next_file() {
+        let fixture = Fixture::new(Ok(vec![rule_detection()]));
+        let shared = SharedExclusions::default();
+        let use_case = fixture.use_case().with_exclusions(shared.clone());
+        let file = Path::new(r"C:\data\build\sample.bin");
+
+        let before = use_case.execute(file);
+        shared.replace(ExclusionSet::new(&[Exclusion::new(
+            ExclusionKind::Path,
+            r"C:\data\build",
+        )
+        .unwrap()]));
+        let during = use_case.execute(file);
+        shared.replace(ExclusionSet::default());
+        let after = use_case.execute(file);
+
+        assert!(before.unwrap().verdict.is_malicious());
+        assert_eq!(during, Err(ScanFileError::Excluded(ExclusionKind::Path)));
+        assert!(after.unwrap().verdict.is_malicious());
     }
 
     #[test]

@@ -5,7 +5,10 @@
 //! cannot misuse a raw handle.
 
 use std::fs::File;
+use std::io;
 
+#[cfg(windows)]
+mod delete;
 #[cfg(windows)]
 mod ntfs;
 
@@ -35,6 +38,26 @@ pub fn ntfs_file_ref(file: &File) -> Option<NtfsFileRef> {
 #[cfg(not(windows))]
 pub fn ntfs_file_ref(_file: &File) -> Option<NtfsFileRef> {
     None
+}
+
+/// Marks an open file so that it is deleted when `file` is closed.
+///
+/// The file is identified by its handle, not by its path, so nothing done to
+/// the path in the meantime (replacing a folder with a junction, for example)
+/// can make this delete another file (threat AM-05). The handle must have
+/// been opened with the `DELETE` access right.
+///
+/// It fails if the file cannot be deleted, for example because it is a
+/// program that is running.
+#[cfg(windows)]
+pub fn delete_on_close(file: &File) -> io::Result<()> {
+    delete::delete_on_close(file)
+}
+
+/// Always fails outside Windows.
+#[cfg(not(windows))]
+pub fn delete_on_close(_file: &File) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(all(test, windows))]
@@ -113,5 +136,54 @@ mod tests {
 
         assert_eq!(after.file_id, before.file_id);
         assert_ne!(after.usn, before.usn);
+    }
+
+    /// Opens with the access right that deleting by handle needs.
+    fn open_for_delete(path: &std::path::Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        File::options()
+            .access_mode(GENERIC_READ | DELETE)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_file_marked_for_deletion_is_gone_when_closed() {
+        let temp = TempFile::new("delete.txt", b"content");
+        let file = open_for_delete(&temp.0);
+
+        delete_on_close(&file).unwrap();
+        drop(file);
+
+        assert!(!temp.0.exists());
+    }
+
+    #[test]
+    fn a_read_only_file_can_be_deleted() {
+        let temp = TempFile::new("read-only.txt", b"content");
+        let mut permissions = fs::metadata(&temp.0).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&temp.0, permissions).unwrap();
+        let file = open_for_delete(&temp.0);
+
+        delete_on_close(&file).unwrap();
+        drop(file);
+
+        assert!(!temp.0.exists());
+    }
+
+    #[test]
+    fn a_handle_without_the_delete_right_is_refused() {
+        let temp = TempFile::new("no-right.txt", b"content");
+        let file = File::open(&temp.0).unwrap();
+
+        let result = delete_on_close(&file);
+        drop(file);
+
+        assert!(result.is_err());
+        assert!(temp.0.exists());
     }
 }

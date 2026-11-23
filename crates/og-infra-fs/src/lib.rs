@@ -6,6 +6,7 @@
 
 mod reader;
 mod signatures;
+mod vault;
 mod walk;
 
 #[cfg(test)]
@@ -13,4 +14,5 @@ mod test_dir;
 
 pub use reader::{DEFAULT_MAX_FILE_SIZE, FsFileReader};
 pub use signatures::{MemoryHashBlocklist, RuleSource, SignatureError, load_rule_sources};
+pub use vault::FsQuarantineVault;
 pub use walk::{WalkEvent, walk_files};

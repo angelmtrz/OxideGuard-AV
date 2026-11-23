@@ -27,6 +27,11 @@ og-infra-yara = { path = "crates/og-infra-yara" }
 # `bundled` compiles SQLite into the binary, so the product does not depend
 # on whatever SQLite version the machine has.
 rusqlite = { version = "0.42", features = ["bundled"] }
+# Encryption of quarantined files. No default features: only the cipher is
+# needed, and random numbers come from getrandom.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+# Same version the rest of the tree already uses.
+getrandom = "0.4"
 windows-service = "0.8"
 windows-sys = "0.61"
 # Same version yara-x already brings in, to avoid a second copy.

@@ -5,6 +5,8 @@
 
 mod args;
 mod check_rules;
+mod data;
+mod manage;
 mod scan;
 
 use std::process::ExitCode;
@@ -26,6 +28,9 @@ fn main() -> ExitCode {
         }
         Ok(Command::Scan(options)) => scan::run(&options),
         Ok(Command::CheckRules(options)) => check_rules::run(&options),
+        Ok(Command::Exclusions(data_dir, command)) => manage::exclusions(&data_dir, &command),
+        Ok(Command::Events(options)) => manage::events(&options),
+        Ok(Command::Quarantine(data_dir, command)) => manage::quarantine(&data_dir, &command),
         Err(message) => {
             eprintln!("og-cli: {message}\n\n{}", args::USAGE);
             ExitCode::from(EXIT_ERROR)

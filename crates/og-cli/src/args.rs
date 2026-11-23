@@ -1,10 +1,21 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+use og_domain::{
+    EventFilter, EventKind, ExclusionId, ExclusionKind, QuarantineId, Severity, Timestamp,
+};
 
 pub const USAGE: &str = "\
 Uso:
   og-cli scan <RUTA> --rules <RUTA> [opciones]
   og-cli check-rules --rules <RUTA> [--wait]
+  og-cli exclusions list --data-dir <CARPETA>
+  og-cli exclusions add <TIPO> <VALOR> --data-dir <CARPETA> [--note <TEXTO>]
+  og-cli exclusions remove <ID> --data-dir <CARPETA>
+  og-cli events --data-dir <CARPETA> [filtros] [--csv <ARCHIVO>]
+  og-cli quarantine list --data-dir <CARPETA>
+  og-cli quarantine delete <ID> --data-dir <CARPETA>
 
 scan: analiza un archivo, o todos los archivos de una carpeta y sus
 subcarpetas. No sigue enlaces simbolicos ni uniones.
@@ -16,7 +27,12 @@ subcarpetas. No sigue enlaces simbolicos ni uniones.
   --cache <ARCHIVO>    Recordar en este archivo los archivos limpios, para no
                        volver a analizarlos mientras no cambien ni cambien las
                        reglas. Se crea si no existe.
-  --quiet              No mostrar los archivos omitidos
+  --data-dir <CARPETA> Carpeta de datos (state.db y cuarentena). Con ella se
+                       aplican las exclusiones y las detecciones quedan en el
+                       historial.
+  --quarantine         Mover a cuarentena cada amenaza encontrada. Requiere
+                       --data-dir. Nunca se aisla nada de la carpeta Windows.
+  --quiet              No mostrar los archivos omitidos ni excluidos
 
 check-rules: comprueba que las reglas compilan y muestra cuantas son.
 
@@ -24,16 +40,34 @@ check-rules: comprueba que las reglas compilan y muestra cuantas son.
   --wait               Mantener las reglas cargadas hasta pulsar Intro, para
                        medir la memoria que ocupan
 
+exclusions: lista, anade o quita exclusiones. TIPO es path (archivo o
+carpeta, ruta absoluta), extension, process (ruta absoluta de un .exe) o
+hash (SHA-256). Se rechazan las demasiado amplias, como C:\\ o exe.
+
+events: muestra el historial, del mas reciente al mas antiguo.
+
+  --from <FECHA>       Desde esta fecha, incluida (AAAA-MM-DD o
+                       AAAA-MM-DDTHH:MM:SSZ, en UTC)
+  --until <FECHA>      Hasta esta fecha, sin incluirla
+  --kind <TIPO>        detection, scan, update, config, license o error
+  --severity <NIVEL>   info, warning o high
+  --limit <N>          Mostrar como mucho N eventos (por defecto 50)
+  --csv <ARCHIVO>      Exportar todos los eventos del filtro a CSV en lugar
+                       de mostrarlos
+
+quarantine: lista los archivos en cuarentena o elimina uno definitivamente.
+
 Opciones generales:
   --help               Mostrar esta ayuda
   --version            Mostrar la version
 
 Codigos de salida:
-  0  scan: sin amenazas en los archivos analizados; check-rules: reglas validas
+  0  scan: sin amenazas en los archivos analizados; otros comandos: correcto
   1  scan: se encontraron amenazas
   2  La operacion no pudo ejecutarse";
 
 const DEFAULT_MAX_SIZE_MB: u64 = 100;
+const DEFAULT_EVENT_LIMIT: u32 = 50;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -41,6 +75,9 @@ pub enum Command {
     Version,
     Scan(ScanOptions),
     CheckRules(CheckRulesOptions),
+    Exclusions(PathBuf, ExclusionCommand),
+    Events(EventsOptions),
+    Quarantine(PathBuf, QuarantineCommand),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +89,9 @@ pub struct ScanOptions {
     pub max_size: u64,
     /// Clean-file cache database, if one is wanted.
     pub cache: Option<PathBuf>,
+    /// Folder with `state.db` and the quarantine vault.
+    pub data_dir: Option<PathBuf>,
+    pub quarantine: bool,
     pub quiet: bool,
 }
 
@@ -62,6 +102,31 @@ pub struct CheckRulesOptions {
     pub wait: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExclusionCommand {
+    List,
+    Add {
+        kind: ExclusionKind,
+        value: String,
+        note: Option<String>,
+    },
+    Remove(ExclusionId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EventsOptions {
+    pub data_dir: PathBuf,
+    pub filter: EventFilter,
+    pub limit: u32,
+    pub csv: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QuarantineCommand {
+    List,
+    Delete(QuarantineId),
+}
+
 /// Parses the arguments after the program name. The error is a message for
 /// the user.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -70,77 +135,255 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     let Some(command) = args.next() else {
         return Err("falta el comando".to_owned());
     };
-    match command.to_str() {
-        Some("--help" | "-h") => Ok(Command::Help),
-        Some("--version" | "-V") => Ok(Command::Version),
-        Some("scan") => parse_scan(&mut args),
-        Some("check-rules") => parse_check_rules(&mut args),
-        _ => Err(format!("comando desconocido: {}", command.display())),
+    let command = match command.to_str() {
+        Some("--help" | "-h") => return Ok(Command::Help),
+        Some("--version" | "-V") => return Ok(Command::Version),
+        Some(name @ ("scan" | "check-rules" | "exclusions" | "events" | "quarantine")) => name,
+        _ => return Err(format!("comando desconocido: {}", command.display())),
+    };
+
+    let Some(parsed) = Parsed::new(args, command)? else {
+        return Ok(Command::Help);
+    };
+    match command {
+        "scan" => parse_scan(parsed),
+        "check-rules" => parse_check_rules(parsed),
+        "exclusions" => parse_exclusions(parsed),
+        "events" => parse_events(parsed),
+        _ => parse_quarantine(parsed),
     }
 }
 
-fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut target = None;
-    let mut rules = None;
-    let mut hashes = None;
-    let mut max_size_mb = DEFAULT_MAX_SIZE_MB;
-    let mut cache = None;
-    let mut quiet = false;
+/// The options and positional arguments of one command.
+struct Parsed {
+    positional: Vec<String>,
+    values: HashMap<&'static str, OsString>,
+    flags: Vec<&'static str>,
+    /// Positional arguments that are paths, kept as given.
+    raw_positional: Vec<OsString>,
+}
 
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Command::Help),
-            Some("--rules") => rules = Some(PathBuf::from(value(args, "--rules")?)),
-            Some("--hashes") => hashes = Some(PathBuf::from(value(args, "--hashes")?)),
-            Some("--cache") => cache = Some(PathBuf::from(value(args, "--cache")?)),
-            Some("--max-size-mb") => {
-                max_size_mb = value(args, "--max-size-mb")?
-                    .to_str()
-                    .and_then(|text| text.parse().ok())
-                    .filter(|megabytes| *megabytes > 0)
-                    .ok_or("--max-size-mb necesita un numero entero mayor que 0")?;
+impl Parsed {
+    /// Returns `None` if help was asked for.
+    fn new(
+        mut args: impl Iterator<Item = OsString>,
+        command: &str,
+    ) -> Result<Option<Self>, String> {
+        let (with_value, flags): (&[&'static str], &[&'static str]) = match command {
+            "scan" => (
+                &[
+                    "--rules",
+                    "--hashes",
+                    "--cache",
+                    "--max-size-mb",
+                    "--data-dir",
+                ],
+                &["--quiet", "--quarantine"],
+            ),
+            "check-rules" => (&["--rules"], &["--wait"]),
+            "exclusions" => (&["--data-dir", "--note"], &[]),
+            "events" => (
+                &[
+                    "--data-dir",
+                    "--from",
+                    "--until",
+                    "--kind",
+                    "--severity",
+                    "--limit",
+                    "--csv",
+                ],
+                &[],
+            ),
+            _ => (&["--data-dir"], &[]),
+        };
+
+        let mut parsed = Parsed {
+            positional: Vec::new(),
+            values: HashMap::new(),
+            flags: Vec::new(),
+            raw_positional: Vec::new(),
+        };
+        while let Some(arg) = args.next() {
+            let text = arg.to_str().unwrap_or_default();
+            if matches!(text, "--help" | "-h") {
+                return Ok(None);
             }
-            Some("--quiet") => quiet = true,
-            Some(option) if option.starts_with('-') => {
-                return Err(format!("opcion desconocida: {option}"));
+            if let Some(option) = with_value.iter().find(|option| **option == text) {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{option} necesita un valor"))?;
+                parsed.values.insert(option, value);
+            } else if let Some(flag) = flags.iter().find(|flag| **flag == text) {
+                parsed.flags.push(flag);
+            } else if text.starts_with("--") {
+                return Err(format!("opcion desconocida: {text}"));
+            } else {
+                parsed.positional.push(arg.to_string_lossy().into_owned());
+                parsed.raw_positional.push(arg);
             }
-            _ if target.is_none() => target = Some(PathBuf::from(arg)),
-            _ => return Err("solo se admite una ruta para analizar".to_owned()),
         }
+        Ok(Some(parsed))
+    }
+
+    fn path(&self, option: &str) -> Option<PathBuf> {
+        self.values.get(option).map(PathBuf::from)
+    }
+
+    fn text(&self, option: &str) -> Option<String> {
+        self.values
+            .get(option)
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    fn flag(&self, flag: &str) -> bool {
+        self.flags.contains(&flag)
+    }
+
+    fn data_dir(&self) -> Result<PathBuf, String> {
+        self.path("--data-dir")
+            .ok_or_else(|| "falta --data-dir con la carpeta de datos".to_owned())
+    }
+
+    /// Fails if there are more positional arguments than `expected`.
+    fn at_most(&self, expected: usize) -> Result<(), String> {
+        match self.positional.get(expected) {
+            Some(extra) => Err(format!("argumento de mas: {extra}")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn parse_scan(parsed: Parsed) -> Result<Command, String> {
+    parsed
+        .at_most(1)
+        .map_err(|_| "solo se admite una ruta para analizar".to_owned())?;
+
+    let max_size_mb = match parsed.text("--max-size-mb") {
+        None => DEFAULT_MAX_SIZE_MB,
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|megabytes| *megabytes > 0)
+            .ok_or("--max-size-mb necesita un numero entero mayor que 0")?,
+    };
+    let data_dir = parsed.path("--data-dir");
+    let quarantine = parsed.flag("--quarantine");
+    if quarantine && data_dir.is_none() {
+        return Err("--quarantine necesita --data-dir".to_owned());
     }
 
     Ok(Command::Scan(ScanOptions {
-        target: target.ok_or("falta la ruta que se quiere analizar")?,
-        rules: rules.ok_or("falta --rules con las reglas YARA")?,
-        hashes,
+        target: parsed
+            .raw_positional
+            .first()
+            .map(PathBuf::from)
+            .ok_or("falta la ruta que se quiere analizar")?,
+        rules: parsed
+            .path("--rules")
+            .ok_or("falta --rules con las reglas YARA")?,
+        hashes: parsed.path("--hashes"),
         max_size: max_size_mb.saturating_mul(1024 * 1024),
-        cache,
-        quiet,
+        cache: parsed.path("--cache"),
+        data_dir,
+        quarantine,
+        quiet: parsed.flag("--quiet"),
     }))
 }
 
-fn parse_check_rules(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut rules = None;
-    let mut wait = false;
-
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Command::Help),
-            Some("--rules") => rules = Some(PathBuf::from(value(args, "--rules")?)),
-            Some("--wait") => wait = true,
-            _ => return Err(format!("opcion desconocida: {}", arg.display())),
-        }
-    }
-
+fn parse_check_rules(parsed: Parsed) -> Result<Command, String> {
+    parsed.at_most(0)?;
     Ok(Command::CheckRules(CheckRulesOptions {
-        rules: rules.ok_or("falta --rules con las reglas YARA")?,
-        wait,
+        rules: parsed
+            .path("--rules")
+            .ok_or("falta --rules con las reglas YARA")?,
+        wait: parsed.flag("--wait"),
     }))
 }
 
-fn value(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<OsString, String> {
-    args.next()
-        .ok_or_else(|| format!("{option} necesita un valor"))
+fn parse_exclusions(parsed: Parsed) -> Result<Command, String> {
+    let data_dir = parsed.data_dir()?;
+    let positional: Vec<&str> = parsed.positional.iter().map(String::as_str).collect();
+    let command = match positional.as_slice() {
+        ["list"] => ExclusionCommand::List,
+        ["add", kind, value] => ExclusionCommand::Add {
+            kind: ExclusionKind::parse(kind).ok_or_else(|| {
+                format!("tipo de exclusion desconocido: {kind} (path, extension, process o hash)")
+            })?,
+            value: (*value).to_owned(),
+            note: parsed.text("--note"),
+        },
+        ["remove", id] => ExclusionCommand::Remove(ExclusionId(parse_id(id)?)),
+        _ => return Err("uso: exclusions list | add <TIPO> <VALOR> | remove <ID>".to_owned()),
+    };
+    if parsed.values.contains_key("--note") && !matches!(command, ExclusionCommand::Add { .. }) {
+        return Err("--note solo se admite con add".to_owned());
+    }
+    Ok(Command::Exclusions(data_dir, command))
+}
+
+fn parse_events(parsed: Parsed) -> Result<Command, String> {
+    parsed.at_most(0)?;
+    let date = |option: &str| -> Result<Option<Timestamp>, String> {
+        parsed
+            .text(option)
+            .map(|text| {
+                Timestamp::parse(&text).ok_or_else(|| {
+                    format!("{option}: fecha no valida: {text} (AAAA-MM-DD o AAAA-MM-DDTHH:MM:SSZ)")
+                })
+            })
+            .transpose()
+    };
+
+    let filter = EventFilter {
+        from: date("--from")?,
+        until: date("--until")?,
+        kind: parsed
+            .text("--kind")
+            .map(|kind| {
+                EventKind::parse(&kind).ok_or_else(|| format!("tipo de evento desconocido: {kind}"))
+            })
+            .transpose()?,
+        severity: parsed
+            .text("--severity")
+            .map(|severity| {
+                Severity::parse(&severity)
+                    .ok_or_else(|| format!("gravedad desconocida: {severity}"))
+            })
+            .transpose()?,
+    };
+    let limit = match parsed.text("--limit") {
+        None => DEFAULT_EVENT_LIMIT,
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or("--limit necesita un numero entero mayor que 0")?,
+    };
+
+    Ok(Command::Events(EventsOptions {
+        data_dir: parsed.data_dir()?,
+        filter,
+        limit,
+        csv: parsed.path("--csv"),
+    }))
+}
+
+fn parse_quarantine(parsed: Parsed) -> Result<Command, String> {
+    let data_dir = parsed.data_dir()?;
+    let positional: Vec<&str> = parsed.positional.iter().map(String::as_str).collect();
+    let command = match positional.as_slice() {
+        ["list"] => QuarantineCommand::List,
+        ["delete", id] => QuarantineCommand::Delete(QuarantineId(parse_id(id)?)),
+        _ => return Err("uso: quarantine list | delete <ID>".to_owned()),
+    };
+    Ok(Command::Quarantine(data_dir, command))
+}
+
+fn parse_id(text: &str) -> Result<i64, String> {
+    text.parse()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| format!("identificador no valido: {text}"))
 }
 
 #[cfg(test)]
@@ -163,6 +406,8 @@ mod tests {
                 hashes: None,
                 max_size: 100 * 1024 * 1024,
                 cache: None,
+                data_dir: None,
+                quarantine: false,
                 quiet: false,
             })
         );
@@ -177,8 +422,11 @@ mod tests {
             "5",
             "--hashes",
             "hashes.txt",
+            "--quarantine",
             "--cache",
             "cache.db",
+            "--data-dir",
+            "data",
             "--rules",
             "rules",
             "target",
@@ -193,6 +441,8 @@ mod tests {
                 hashes: Some(PathBuf::from("hashes.txt")),
                 max_size: 5 * 1024 * 1024,
                 cache: Some(PathBuf::from("cache.db")),
+                data_dir: Some(PathBuf::from("data")),
+                quarantine: true,
                 quiet: true,
             })
         );
@@ -217,16 +467,108 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_commands_are_parsed() {
+        let data = PathBuf::from("data");
+        assert_eq!(
+            parse_str(&["exclusions", "list", "--data-dir", "data"]),
+            Ok(Command::Exclusions(data.clone(), ExclusionCommand::List))
+        );
+        assert_eq!(
+            parse_str(&[
+                "exclusions",
+                "add",
+                "path",
+                r"C:\build",
+                "--note",
+                "compilacion",
+                "--data-dir",
+                "data"
+            ]),
+            Ok(Command::Exclusions(
+                data.clone(),
+                ExclusionCommand::Add {
+                    kind: ExclusionKind::Path,
+                    value: r"C:\build".to_owned(),
+                    note: Some("compilacion".to_owned()),
+                }
+            ))
+        );
+        assert_eq!(
+            parse_str(&["exclusions", "remove", "3", "--data-dir", "data"]),
+            Ok(Command::Exclusions(
+                data,
+                ExclusionCommand::Remove(ExclusionId(3))
+            ))
+        );
+    }
+
+    #[test]
+    fn events_are_parsed_with_their_filters() {
+        let command = parse_str(&[
+            "events",
+            "--data-dir",
+            "data",
+            "--from",
+            "2026-11-01",
+            "--until",
+            "2026-11-13T10:00:00Z",
+            "--kind",
+            "detection",
+            "--severity",
+            "high",
+            "--limit",
+            "10",
+            "--csv",
+            "out.csv",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            command,
+            Command::Events(EventsOptions {
+                data_dir: PathBuf::from("data"),
+                filter: EventFilter {
+                    from: Timestamp::parse("2026-11-01"),
+                    until: Timestamp::parse("2026-11-13T10:00:00Z"),
+                    kind: Some(EventKind::Detection),
+                    severity: Some(Severity::High),
+                },
+                limit: 10,
+                csv: Some(PathBuf::from("out.csv")),
+            })
+        );
+    }
+
+    #[test]
+    fn quarantine_commands_are_parsed() {
+        assert_eq!(
+            parse_str(&["quarantine", "list", "--data-dir", "data"]),
+            Ok(Command::Quarantine(
+                PathBuf::from("data"),
+                QuarantineCommand::List
+            ))
+        );
+        assert_eq!(
+            parse_str(&["quarantine", "delete", "7", "--data-dir", "data"]),
+            Ok(Command::Quarantine(
+                PathBuf::from("data"),
+                QuarantineCommand::Delete(QuarantineId(7))
+            ))
+        );
+    }
+
+    #[test]
     fn help_and_version_are_recognized() {
         assert_eq!(parse_str(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["scan", "--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["check-rules", "--help"]), Ok(Command::Help));
+        assert_eq!(parse_str(&["events", "--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["--version"]), Ok(Command::Version));
     }
 
     #[test]
     fn invalid_command_lines_are_rejected() {
-        let invalid: [&[&str]; 12] = [
+        let invalid: [&[&str]; 25] = [
             &[],
             &["delete"],
             &["scan"],
@@ -236,9 +578,22 @@ mod tests {
             &["scan", "target", "other", "--rules", "rules"],
             &["scan", "target", "--rules", "rules", "--max-size-mb", "0"],
             &["scan", "target", "--rules", "rules", "--unknown"],
+            &["scan", "target", "--rules", "rules", "--quarantine"],
             &["check-rules"],
             &["check-rules", "--rules"],
             &["check-rules", "--rules", "rules", "extra"],
+            &["exclusions", "list"],
+            &["exclusions", "--data-dir", "d"],
+            &["exclusions", "add", "path", "--data-dir", "d"],
+            &["exclusions", "add", "folder", "x", "--data-dir", "d"],
+            &["exclusions", "remove", "abc", "--data-dir", "d"],
+            &["exclusions", "list", "--note", "x", "--data-dir", "d"],
+            &["events"],
+            &["events", "--data-dir", "d", "--from", "yesterday"],
+            &["events", "--data-dir", "d", "--kind", "virus"],
+            &["events", "--data-dir", "d", "--limit", "0"],
+            &["quarantine", "delete", "0", "--data-dir", "d"],
+            &["quarantine", "restore", "1", "--data-dir", "d"],
         ];
 
         for args in invalid {

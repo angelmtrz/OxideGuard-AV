@@ -1,6 +1,6 @@
 [package]
 name = "og-infra-sqlite"
-description = "OxideGuard AV SQLite storage: schema migrations and the clean-file cache."
+description = "OxideGuard AV SQLite storage: schema migrations, the clean-file cache, the event history, the exclusions and the quarantine record."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

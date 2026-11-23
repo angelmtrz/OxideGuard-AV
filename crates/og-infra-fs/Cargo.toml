@@ -1,6 +1,6 @@
 [package]
 name = "og-infra-fs"
-description = "OxideGuard AV local file system adapters: file reader, directory walker and signature files."
+description = "OxideGuard AV local file system adapters: file reader, directory walker, signature files and quarantine vault."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 og-domain.workspace = true
 og-infra-windows.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
