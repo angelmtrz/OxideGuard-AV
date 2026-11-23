@@ -11,6 +11,8 @@ use std::io;
 mod delete;
 #[cfg(windows)]
 mod ntfs;
+#[cfg(windows)]
+mod token;
 
 /// How NTFS identifies a file and the last change made to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,19 @@ pub fn delete_on_close(file: &File) -> io::Result<()> {
 #[cfg(not(windows))]
 pub fn delete_on_close(_file: &File) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// True if this process runs with an elevated administrator token, which
+/// is what changing the protection requires (CU-03, CU-05).
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    token::is_elevated()
+}
+
+/// Always false outside Windows.
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
 }
 
 #[cfg(all(test, windows))]
@@ -185,5 +200,20 @@ mod tests {
 
         assert!(result.is_err());
         assert!(temp.0.exists());
+    }
+
+    /// `net session` only works from an elevated process, so it gives an
+    /// independent answer, whatever the machine running the tests.
+    #[test]
+    fn elevation_agrees_with_an_independent_check() {
+        let net_session = std::process::Command::new("net")
+            .arg("session")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+
+        assert_eq!(is_elevated(), net_session);
     }
 }

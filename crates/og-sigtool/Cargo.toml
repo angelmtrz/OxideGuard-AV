@@ -1,0 +1,16 @@
+[package]
+name = "og-sigtool"
+description = "OxideGuard AV signature package tool: key generation, building and verification."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+og-domain.workspace = true
+og-infra-fs.workspace = true
+og-infra-yara.workspace = true
+og-signatures.workspace = true
+
+[lints]
+workspace = true

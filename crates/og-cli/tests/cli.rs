@@ -696,4 +696,232 @@ mod data_folder {
         assert!(content.contains(",scan,info,"));
         assert!(filtered.stdout.contains("Mostrados: 0 de 0"));
     }
+
+    /// HU-12. Restoring needs an elevated console. The tests check whichever
+    /// case applies to the machine running them: here a developer's normal
+    /// console, in CI an elevated runner.
+    #[test]
+    fn restoring_requires_an_administrator_and_gives_the_file_back() {
+        let fixture = Fixture::new();
+        let threat = fixture.target.write("downloads/tool.bin", &malicious());
+        fixture.scan_with_data(&["--quarantine"]);
+        assert!(!threat.exists());
+
+        let run = fixture.manage(&["quarantine", "restore", "1", "--exclude-hash"]);
+        let list = fixture.manage(&["quarantine", "list"]).stdout;
+
+        if og_infra_windows::is_elevated() {
+            assert_eq!(run.code, 0, "{}", run.stderr);
+            assert_eq!(fs::read(&threat).unwrap(), malicious());
+            assert!(list.starts_with("1\trestored\t"), "{list}");
+            assert!(fixture.vault_copies().is_empty());
+            // Excluded, so the next scan leaves it alone.
+            let again = fixture.scan_with_data(&["--quarantine"]);
+            assert_eq!(again.code, 0, "{}", again.stdout);
+            assert!(threat.exists());
+        } else {
+            assert_eq!(run.code, 2);
+            assert!(run.stderr.contains("administrador"), "{}", run.stderr);
+            assert!(!threat.exists());
+            assert!(list.starts_with("1\tquarantined\t"), "{list}");
+            assert_eq!(fixture.vault_copies().len(), 1);
+        }
+    }
+}
+
+/// Acceptance tests for HU-14 and HU-56: signature packages installed in
+/// the data folder. Debug builds trust the public test key, so the tests
+/// sign their own packages.
+mod installed_signatures {
+    use super::*;
+    use og_domain::Timestamp;
+    use og_signatures::testing::{TEST_KEY_ID, test_signing_key};
+    use og_signatures::{PartData, SigningKey, build_package};
+
+    struct Setup {
+        dir: TestDir,
+        target: TestDir,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            Self {
+                dir: TestDir::new(),
+                target: TestDir::new(),
+            }
+        }
+
+        fn data_dir(&self) -> String {
+            self.dir.path().join("data").to_str().unwrap().to_owned()
+        }
+
+        fn package(&self, version: u64, key: &SigningKey, rules: &str) -> String {
+            let parts = vec![
+                PartData {
+                    name: "rules/core.yar".to_owned(),
+                    data: rules.as_bytes().to_vec(),
+                },
+                PartData {
+                    name: "hashes.txt".to_owned(),
+                    data: format!("{ABC_SHA256} Known.Hash\n").into_bytes(),
+                },
+            ];
+            let package = build_package(
+                version,
+                Timestamp::parse("2026-11-23T10:00:00Z").unwrap(),
+                TEST_KEY_ID,
+                key,
+                &parts,
+            )
+            .unwrap();
+            let path = self.dir.path().join(format!("v{version}.ogsig"));
+            fs::write(&path, package).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+
+        fn update(&self, package: &str) -> Run {
+            cli(&[
+                "update",
+                "--package",
+                package,
+                "--data-dir",
+                &self.data_dir(),
+            ])
+        }
+
+        fn scan(&self) -> Run {
+            let target = self.target.path().to_str().unwrap().to_owned();
+            cli(&["scan", &target, "--data-dir", &self.data_dir()])
+        }
+    }
+
+    #[test]
+    fn an_installed_package_is_used_to_scan() {
+        let setup = Setup::new();
+        setup
+            .target
+            .write("a.bin", format!("x {MARKER} x").as_bytes());
+        setup.target.write("b.txt", b"abc");
+
+        let update = setup.update(&setup.package(2_026_112_301, &test_signing_key(), RULES));
+        let status = cli(&["signatures", "--data-dir", &setup.data_dir()]);
+        let scan = setup.scan();
+
+        assert_eq!(update.code, 0, "{}", update.stderr);
+        assert!(
+            update.stdout.contains("version 2026112301 (1 reglas)"),
+            "{}",
+            update.stdout
+        );
+        assert!(
+            status.stdout.contains("Version 2026112301 (1 reglas)"),
+            "{}",
+            status.stdout
+        );
+        assert_eq!(scan.code, 1, "{}", scan.stderr);
+        assert!(
+            scan.stdout
+                .contains("Firmas instaladas: version 2026112301")
+        );
+        assert!(scan.stdout.contains("AMENAZA\tOxideGuard_Test_Threat"));
+        assert!(
+            scan.stdout.contains("AMENAZA\tKnown.Hash"),
+            "{}",
+            scan.stdout
+        );
+    }
+
+    /// RNF-12: an older or equal version is refused and the newer one stays.
+    #[test]
+    fn an_older_package_is_refused() {
+        let setup = Setup::new();
+        setup.update(&setup.package(5, &test_signing_key(), RULES));
+
+        let older = setup.update(&setup.package(4, &test_signing_key(), RULES));
+        let same = setup.update(&setup.package(5, &test_signing_key(), RULES));
+        let status = cli(&["signatures", "--data-dir", &setup.data_dir()]);
+        let events = cli(&[
+            "events",
+            "--kind",
+            "update",
+            "--data-dir",
+            &setup.data_dir(),
+        ]);
+
+        assert_eq!(older.code, 2);
+        assert!(older.stderr.contains("no es posterior"), "{}", older.stderr);
+        assert_eq!(same.code, 2);
+        assert!(status.stdout.starts_with("Version 5 "), "{}", status.stdout);
+        assert!(
+            events.stdout.contains("\tupdate\thigh\tupdate_rejected\t"),
+            "{}",
+            events.stdout
+        );
+    }
+
+    /// Threat AM-10: a package signed with a key the program does not trust.
+    #[test]
+    fn a_package_from_an_unknown_key_is_refused() {
+        let setup = Setup::new();
+        let forged = setup.package(9, &SigningKey::generate().unwrap(), RULES);
+
+        let run = setup.update(&forged);
+        let status = cli(&["signatures", "--data-dir", &setup.data_dir()]);
+
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains("paquete rechazado"), "{}", run.stderr);
+        assert!(status.stdout.contains("No hay firmas instaladas"));
+    }
+
+    #[test]
+    fn rules_that_do_not_compile_keep_the_previous_version() {
+        let setup = Setup::new();
+        setup.update(&setup.package(5, &test_signing_key(), RULES));
+
+        let run = setup.update(&setup.package(6, &test_signing_key(), "rule Broken {"));
+        let status = cli(&["signatures", "--data-dir", &setup.data_dir()]);
+
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains("no compilan"), "{}", run.stderr);
+        assert!(status.stdout.starts_with("Version 5 "), "{}", status.stdout);
+    }
+
+    /// HU-56: compiled rules that are gone or damaged are rebuilt from the
+    /// signed package, and the scan goes on.
+    #[test]
+    fn damaged_compiled_rules_are_rebuilt() {
+        let setup = Setup::new();
+        setup
+            .target
+            .write("a.bin", format!("x {MARKER} x").as_bytes());
+        setup.update(&setup.package(5, &test_signing_key(), RULES));
+        let compiled = setup
+            .dir
+            .path()
+            .join("data")
+            .join("signatures")
+            .join("0000000005")
+            .join("rules.sealed");
+        fs::write(&compiled, b"damaged").unwrap();
+
+        let scan = setup.scan();
+
+        assert_eq!(scan.code, 1, "{}", scan.stderr);
+        assert!(scan.stdout.contains("AMENAZA\tOxideGuard_Test_Threat"));
+        assert_ne!(fs::read(&compiled).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn scanning_without_rules_or_installed_signatures_fails() {
+        let setup = Setup::new();
+
+        let run = setup.scan();
+
+        assert_eq!(run.code, 2);
+        assert!(
+            run.stderr.contains("no hay firmas instaladas"),
+            "{}",
+            run.stderr
+        );
+    }
 }

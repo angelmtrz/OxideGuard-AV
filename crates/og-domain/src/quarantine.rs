@@ -112,6 +112,14 @@ pub enum VaultError {
     NotFound,
     /// The copy in the vault is damaged.
     Corrupt,
+    /// A file already exists where the restored one would go. It is never
+    /// overwritten.
+    DestinationExists,
+    /// The destination is not an absolute path, or one of its folders is a
+    /// symbolic link, a junction or a mount point (threat AM-04).
+    UnsafeDestination,
+    /// The folder that would hold the restored file does not exist.
+    MissingFolder,
     /// Any other failure, with the system's description.
     Io(String),
 }
@@ -123,6 +131,11 @@ impl fmt::Display for VaultError {
             VaultError::Changed => f.write_str("the file changed after it was detected"),
             VaultError::NotFound => f.write_str("the copy is not in the vault"),
             VaultError::Corrupt => f.write_str("the copy in the vault is damaged"),
+            VaultError::DestinationExists => f.write_str("the destination file already exists"),
+            VaultError::UnsafeDestination => {
+                f.write_str("the destination path goes through a link or junction")
+            }
+            VaultError::MissingFolder => f.write_str("the destination folder does not exist"),
             VaultError::Io(message) => write!(f, "quarantine vault error: {message}"),
         }
     }
@@ -156,6 +169,28 @@ pub trait QuarantineVault: Send + Sync {
 
     /// Deletes a copy from the vault for good.
     fn delete(&self, vault_name: &str) -> Result<(), VaultError>;
+
+    /// Writes the content of a copy to a new file at `destination`, which
+    /// must not exist, and checks it has the expected hash. The copy stays
+    /// in the vault.
+    ///
+    /// The file is written with the identity of the calling process, so the
+    /// caller decides whose permissions apply.
+    fn restore(
+        &self,
+        vault_name: &str,
+        expected: &Sha256,
+        destination: &Path,
+    ) -> Result<Box<dyn RestoredFile>, VaultError>;
+}
+
+/// A file restored from the vault, not yet confirmed.
+pub trait RestoredFile {
+    /// Keeps the restored file.
+    fn keep(self: Box<Self>);
+
+    /// Deletes the restored file, as if the restore had not happened.
+    fn undo(self: Box<Self>);
 }
 
 /// True for a path inside the Windows folder of any drive.

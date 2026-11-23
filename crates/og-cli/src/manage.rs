@@ -1,19 +1,29 @@
 //! Commands that read or change what is stored in the data folder:
-//! exclusions, the event history and the quarantine.
+//! exclusions, the event history, the quarantine and the signatures.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use og_application::{
-    DeleteQuarantined, ManageExclusions, ManageExclusionsError, SharedExclusions, export_events_csv,
+    DeleteQuarantined, ManageExclusions, ManageExclusionsError, RestoreQuarantined,
+    RestoreQuarantinedError, RestoreRequest, SharedExclusions, UpdateError, UpdateSignatures,
+    export_events_csv,
 };
-use og_domain::{EventLog, QuarantineStore};
+use og_domain::{
+    EventLog, ExclusionKind, InstallError, QuarantineId, QuarantineStore, SignatureVersionStore,
+    VaultError,
+};
+use og_infra_sqlite::StateDb;
 
 use crate::EXIT_ERROR;
 use crate::args::{EventsOptions, ExclusionCommand, QuarantineCommand};
-use crate::data::{actor, now, open_state, open_vault};
+use crate::data::{actor, now, open_state, open_vault, signature_folder};
+
+/// Largest package file read, the same limit the package format sets.
+const MAX_PACKAGE_SIZE: u64 = 512 * 1024 * 1024;
 
 fn report(result: Result<(), String>) -> ExitCode {
     match result {
@@ -187,5 +197,158 @@ fn run_quarantine(data_dir: &Path, command: &QuarantineCommand) -> Result<(), St
             );
             Ok(())
         }
+        QuarantineCommand::Restore {
+            id,
+            to,
+            exclude_hash,
+        } => restore(data_dir, state, *id, to.as_deref(), *exclude_hash),
     }
+}
+
+/// HU-12. Restoring puts a detected file back, so it needs an elevated
+/// administrator. The file is written by this process, so with the identity
+/// of whoever asked, never with the service's.
+fn restore(
+    data_dir: &Path,
+    state: Arc<StateDb>,
+    id: QuarantineId,
+    to: Option<&Path>,
+    exclude_hash: bool,
+) -> Result<(), String> {
+    if !og_infra_windows::is_elevated() {
+        return Err(
+            "restaurar un archivo requiere una consola de administrador (ejecutar como \
+             administrador)"
+                .to_owned(),
+        );
+    }
+    let destination = to
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|error| format!("--to: {error}"))?;
+
+    let vault = open_vault(data_dir)?;
+    let actor = actor();
+    let restored = RestoreQuarantined::new(vault, state.clone())
+        .execute(RestoreRequest {
+            id,
+            destination: destination.as_deref(),
+            actor: &actor,
+            at: now(),
+        })
+        .map_err(|error| match error {
+            RestoreQuarantinedError::NotFound => {
+                "no existe un elemento de cuarentena con ese identificador".to_owned()
+            }
+            RestoreQuarantinedError::NotInQuarantine(status) => {
+                format!("el elemento ya no esta en cuarentena: {}", status.as_str())
+            }
+            RestoreQuarantinedError::Vault(VaultError::DestinationExists) => {
+                "ya existe un archivo en el destino; elige otro con --to".to_owned()
+            }
+            RestoreQuarantinedError::Vault(VaultError::MissingFolder) => {
+                "la carpeta de destino no existe; elige otra con --to".to_owned()
+            }
+            RestoreQuarantinedError::Vault(VaultError::UnsafeDestination) => {
+                "la ruta de destino atraviesa un enlace o una union, o no es absoluta; \
+                 se rechaza por seguridad"
+                    .to_owned()
+            }
+            RestoreQuarantinedError::Vault(VaultError::Corrupt) => {
+                "la copia en cuarentena esta danada y no se puede recuperar; \
+                 el elemento queda marcado como irrecuperable"
+                    .to_owned()
+            }
+            other => other.to_string(),
+        })?;
+
+    println!(
+        "Restaurado: {} ({})",
+        restored.destination.display(),
+        restored.item.threat_name
+    );
+    if !restored.copy_removed {
+        eprintln!("og-cli: AVISO: no se pudo borrar la copia de la cuarentena");
+    }
+
+    if exclude_hash {
+        let manage = ManageExclusions::new(state, SharedExclusions::default())
+            .map_err(|error| error.to_string())?;
+        let note = format!("restaurado de cuarentena: {}", restored.item.threat_name);
+        match manage.add(
+            ExclusionKind::Hash,
+            &restored.item.sha256.to_string(),
+            Some(&note),
+            &actor,
+            now(),
+        ) {
+            Ok(stored) => println!("Hash excluido (exclusion {})", stored.id.0),
+            Err(ManageExclusionsError::Duplicate(id)) => {
+                println!("El hash ya estaba excluido (exclusion {})", id.0);
+            }
+            Err(error) => return Err(exclusion_message(error)),
+        }
+    } else {
+        println!("Aviso: se volvera a detectar en el proximo analisis salvo que excluyas su hash");
+    }
+    Ok(())
+}
+
+pub fn update(data_dir: &Path, package: &Path) -> ExitCode {
+    report(run_update(data_dir, package))
+}
+
+fn run_update(data_dir: &Path, package_path: &Path) -> Result<(), String> {
+    let state = open_state(data_dir)?;
+    let folder = signature_folder(data_dir)?;
+    let size = fs::metadata(package_path)
+        .map_err(|error| format!("{}: {error}", package_path.display()))?
+        .len();
+    if size > MAX_PACKAGE_SIZE {
+        return Err(format!(
+            "{}: el paquete es demasiado grande",
+            package_path.display()
+        ));
+    }
+    let package =
+        fs::read(package_path).map_err(|error| format!("{}: {error}", package_path.display()))?;
+
+    let installed = UpdateSignatures::new(Arc::new(folder), state.clone(), state)
+        .execute(&package, now())
+        .map_err(|error| match error {
+            UpdateError::NotNewer { offered, active } => format!(
+                "la version {offered} no es posterior a la instalada ({active}); no se instala"
+            ),
+            UpdateError::Install(InstallError::Rejected(reason)) => {
+                format!("paquete rechazado: {reason}")
+            }
+            UpdateError::Install(InstallError::Compile(reason)) => {
+                format!(
+                    "las reglas del paquete no compilan; se mantiene la version anterior\n{reason}"
+                )
+            }
+            other => other.to_string(),
+        })?;
+
+    println!(
+        "Firmas actualizadas: version {} ({} reglas), publicada {}",
+        installed.version, installed.rules_count, installed.published_at
+    );
+    Ok(())
+}
+
+pub fn signatures(data_dir: &Path) -> ExitCode {
+    report(run_signatures(data_dir))
+}
+
+fn run_signatures(data_dir: &Path) -> Result<(), String> {
+    let state = open_state(data_dir)?;
+    match state.active().map_err(|error| error.to_string())? {
+        Some(version) => println!(
+            "Version {} ({} reglas), publicada {}, instalada {}",
+            version.version, version.rules_count, version.published_at, version.installed_at
+        ),
+        None => println!("No hay firmas instaladas"),
+    }
+    Ok(())
 }

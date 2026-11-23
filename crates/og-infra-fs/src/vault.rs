@@ -1,38 +1,28 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
-use chacha20poly1305::{AeadInOut, Key, KeyInit, XChaCha20Poly1305, XNonce};
-use og_domain::{IsolatedFile, QuarantineVault, Sha256, VaultError};
-use sha2::Digest;
+use og_domain::{IsolatedFile, QuarantineVault, RestoredFile, Sha256, VaultError};
 
-/// Start of every file in the vault: a mark and the format version.
-const MAGIC: [u8; 5] = *b"OGQV\x01";
-/// Random bytes that follow the mark. With a chunk counter and a flag for
-/// the last chunk they form the 24-byte nonce of each chunk.
-const NONCE_PREFIX_SIZE: usize = 19;
-const HEADER_SIZE: usize = MAGIC.len() + NONCE_PREFIX_SIZE;
-/// The content is encrypted in pieces of this size, so a large file never
-/// has to be in memory whole.
-const CHUNK_SIZE: usize = 64 * 1024;
-/// Authentication tag added to each chunk.
-const TAG_SIZE: usize = 16;
-const KEY_SIZE: usize = 32;
+use crate::sealed::{KeyFile, SealError, SealingKey};
+
+/// Mark of the files in the vault.
+const MARK: &[u8; 4] = b"OGQV";
 const KEY_FILE: &str = "vault.key";
 
 /// The quarantine vault: a folder of encrypted files (RF-05).
 ///
-/// Each file is encrypted and authenticated with XChaCha20-Poly1305 under a
-/// key created the first time the vault is opened. The aim is that a
-/// quarantined file cannot run and is not recognized by other security
-/// products, and that a damaged copy is noticed; it is not to keep the
-/// content secret from an administrator, who can read the key.
+/// Each file is sealed (see `sealed.rs`) under a key created the first time
+/// the vault is opened. The aim is that a quarantined file cannot run and is
+/// not recognized by other security products, and that a damaged copy is
+/// noticed; it is not to keep the content secret from an administrator, who
+/// can read the key.
 ///
 /// Nothing but the content is stored here. The original path and the rest
 /// of the record live in the database.
 pub struct FsQuarantineVault {
     dir: PathBuf,
-    cipher: XChaCha20Poly1305,
+    key: SealingKey,
 }
 
 impl FsQuarantineVault {
@@ -43,10 +33,10 @@ impl FsQuarantineVault {
     /// replacing it would make every file in the vault unrecoverable.
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let key = load_or_create_key(&dir.join(KEY_FILE))?;
+        let key = SealingKey::load_or_create(&dir.join(KEY_FILE), KeyFile::MustBeValid)?;
         Ok(Self {
             dir: dir.to_owned(),
-            cipher: XChaCha20Poly1305::new(&Key::from(key)),
+            key,
         })
     }
 
@@ -61,6 +51,19 @@ impl FsQuarantineVault {
         well_formed.then(|| self.dir.join(vault_name))
     }
 
+    /// Reads a copy back, writing its content to `out`.
+    fn read_copy(&self, copy: &Path, out: &mut dyn io::Write) -> Result<Sha256, VaultError> {
+        let mut stored = File::open(copy).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => VaultError::NotFound,
+            _ => io_error(error),
+        })?;
+        match self.key.open(MARK, b"", &mut stored, out) {
+            Ok((sha256, _)) => Ok(sha256),
+            Err(SealError::Corrupt) => Err(VaultError::Corrupt),
+            Err(SealError::Io(error)) => Err(io_error(error)),
+        }
+    }
+
     /// Encrypts the open file into a new copy and checks the copy.
     fn copy_in(&self, source: &File, expected: &Sha256, copy: &Path) -> Result<u64, VaultError> {
         let mut out = File::options()
@@ -69,7 +72,10 @@ impl FsQuarantineVault {
             .open(copy)
             .map_err(io_error)?;
         let mut source = source;
-        let (sha256, size) = encrypt(&self.cipher, &mut source, &mut out).map_err(io_error)?;
+        let (sha256, size) = self
+            .key
+            .seal(MARK, b"", &mut source, &mut out)
+            .map_err(io_error)?;
         if sha256 != *expected {
             return Err(VaultError::Changed);
         }
@@ -79,9 +85,7 @@ impl FsQuarantineVault {
 
         // Read back from the disk: the original is deleted only if what was
         // stored really gives the same content again.
-        let mut stored = File::open(copy).map_err(io_error)?;
-        let (stored_sha256, _) = decrypt(&self.cipher, &mut stored, &mut io::sink())?;
-        if stored_sha256 != *expected {
+        if self.read_copy(copy, &mut io::sink())? != *expected {
             return Err(VaultError::Corrupt);
         }
         Ok(size)
@@ -99,7 +103,8 @@ impl QuarantineVault for FsQuarantineVault {
         }
 
         let mut name_bytes = [0u8; 16];
-        getrandom::fill(&mut name_bytes).map_err(random_error)?;
+        getrandom::fill(&mut name_bytes)
+            .map_err(|error| VaultError::Io(format!("no random numbers available: {error}")))?;
         let vault_name: String = name_bytes
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -128,6 +133,35 @@ impl QuarantineVault for FsQuarantineVault {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Err(VaultError::NotFound),
             Err(error) => Err(io_error(error)),
         }
+    }
+
+    fn restore(
+        &self,
+        vault_name: &str,
+        expected: &Sha256,
+        destination: &Path,
+    ) -> Result<Box<dyn RestoredFile>, VaultError> {
+        let copy = self.path_of(vault_name).ok_or(VaultError::NotFound)?;
+        if !copy.is_file() {
+            return Err(VaultError::NotFound);
+        }
+
+        // The folders stay open, so none can be swapped for a link while
+        // the file is written.
+        let (file, _folders) = create_restored(destination)?;
+        let restored = FsRestoredFile {
+            file: Some(file),
+            kept: false,
+        };
+
+        let mut out = restored.file.as_ref().ok_or(VaultError::Corrupt)?;
+        let sha256 = self.read_copy(&copy, &mut out)?;
+        if sha256 != *expected {
+            return Err(VaultError::Corrupt);
+        }
+        out.sync_all().map_err(io_error)?;
+        Ok(Box::new(restored))
+        // On any error above, dropping `restored` deletes the partial file.
     }
 }
 
@@ -171,33 +205,30 @@ impl Drop for FsIsolatedFile {
     }
 }
 
+struct FsRestoredFile {
+    file: Option<File>,
+    kept: bool,
+}
+
+impl RestoredFile for FsRestoredFile {
+    fn keep(mut self: Box<Self>) {
+        self.kept = true;
+    }
+
+    fn undo(self: Box<Self>) {}
+}
+
+impl Drop for FsRestoredFile {
+    fn drop(&mut self) {
+        if let (false, Some(file)) = (self.kept, self.file.take()) {
+            // Through the handle that was written, like the quarantine.
+            let _ = og_infra_windows::delete_on_close(&file);
+        }
+    }
+}
+
 fn io_error(error: io::Error) -> VaultError {
     VaultError::Io(error.to_string())
-}
-
-fn random_error(error: getrandom::Error) -> VaultError {
-    VaultError::Io(format!("no random numbers available: {error}"))
-}
-
-fn load_or_create_key(path: &Path) -> io::Result<[u8; KEY_SIZE]> {
-    match File::options().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            let mut key = [0u8; KEY_SIZE];
-            getrandom::fill(&mut key).map_err(io::Error::other)?;
-            file.write_all(&key)?;
-            file.sync_all()?;
-            Ok(key)
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            fs::read(path)?.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is not a valid vault key", path.display()),
-                )
-            })
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Opens the file to quarantine without following a link, with the right to
@@ -206,16 +237,10 @@ fn load_or_create_key(path: &Path) -> io::Result<[u8; KEY_SIZE]> {
 fn open_for_isolation(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    const DELETE: u32 = 0x0001_0000;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    // Opens the link itself instead of its target.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
     File::options()
-        .access_mode(GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .access_mode(win::GENERIC_READ | win::DELETE)
+        .share_mode(win::FILE_SHARE_READ)
+        .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
 
@@ -229,289 +254,128 @@ fn open_for_isolation(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// Nonce of one chunk. The counter makes chunks impossible to reorder, and
-/// the flag makes it impossible to cut the file short at a chunk boundary.
-fn nonce(prefix: &[u8; NONCE_PREFIX_SIZE], index: u32, last: bool) -> XNonce {
-    let mut nonce = [0u8; 24];
-    nonce[..NONCE_PREFIX_SIZE].copy_from_slice(prefix);
-    nonce[NONCE_PREFIX_SIZE..23].copy_from_slice(&index.to_be_bytes());
-    nonce[23] = u8::from(last);
-    XNonce::from(nonce)
-}
-
-/// Replaces the content of `buffer` with up to `size` bytes from `source`.
-/// Fewer bytes mean the source ended.
-fn fill(source: &mut dyn Read, buffer: &mut Vec<u8>, size: usize) -> io::Result<()> {
-    buffer.clear();
-    source.take(size as u64).read_to_end(buffer)?;
-    Ok(())
-}
-
-fn too_long() -> io::Error {
-    io::Error::other("content too long for the vault format")
-}
-
-/// Writes the encrypted form of `source` to `out`. Returns the hash and the
-/// size of the content read.
-fn encrypt(
-    cipher: &XChaCha20Poly1305,
-    source: &mut dyn Read,
-    out: &mut dyn Write,
-) -> io::Result<(Sha256, u64)> {
-    let mut header = [0u8; HEADER_SIZE];
-    header[..MAGIC.len()].copy_from_slice(&MAGIC);
-    let mut prefix = [0u8; NONCE_PREFIX_SIZE];
-    getrandom::fill(&mut prefix).map_err(io::Error::other)?;
-    header[MAGIC.len()..].copy_from_slice(&prefix);
-    out.write_all(&header)?;
-
-    let mut hasher = sha2::Sha256::new();
-    let mut size = 0u64;
-    let mut index = 0u32;
-    let mut current = Vec::with_capacity(CHUNK_SIZE + TAG_SIZE);
-    let mut next = Vec::with_capacity(CHUNK_SIZE + TAG_SIZE);
-
-    fill(source, &mut current, CHUNK_SIZE)?;
-    loop {
-        // Reading one chunk ahead tells whether the current one is the last.
-        if current.len() == CHUNK_SIZE {
-            fill(source, &mut next, CHUNK_SIZE)?;
-        } else {
-            next.clear();
-        }
-        let last = next.is_empty();
-
-        hasher.update(&current);
-        size += current.len() as u64;
-        // The header is authenticated with every chunk, so it cannot be
-        // altered either.
-        cipher
-            .encrypt_in_place(&nonce(&prefix, index, last), &header, &mut current)
-            .map_err(|_| too_long())?;
-        out.write_all(&current)?;
-
-        if last {
-            break;
-        }
-        std::mem::swap(&mut current, &mut next);
-        index = index.checked_add(1).ok_or_else(too_long)?;
-    }
-
-    Ok((Sha256::from_bytes(hasher.finalize().into()), size))
-}
-
-/// Writes the original content of an encrypted `source` to `out`. Returns
-/// the hash and the size of the content written.
+/// Creates the file a restore writes to, refusing any path that goes through
+/// a link (threat AM-04).
 ///
-/// Content is written as each chunk is verified. On `Corrupt`, whatever was
-/// written before must be thrown away.
-fn decrypt(
-    cipher: &XChaCha20Poly1305,
-    source: &mut dyn Read,
-    out: &mut dyn Write,
-) -> Result<(Sha256, u64), VaultError> {
-    let mut header = Vec::with_capacity(HEADER_SIZE);
-    fill(source, &mut header, HEADER_SIZE).map_err(io_error)?;
-    if header.len() != HEADER_SIZE || header[..MAGIC.len()] != MAGIC {
-        return Err(VaultError::Corrupt);
-    }
-    let mut prefix = [0u8; NONCE_PREFIX_SIZE];
-    prefix.copy_from_slice(&header[MAGIC.len()..]);
+/// Each folder from the root down is opened on its own without following
+/// reparse points, checked, and kept open without sharing the right to
+/// delete it. A folder held that way cannot be renamed or replaced, so once
+/// a folder is checked it stays what was checked, and the next one is
+/// reached through it.
+#[cfg(windows)]
+fn create_restored(destination: &Path) -> Result<(File, Vec<File>), VaultError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
-    const ENCRYPTED_CHUNK_SIZE: usize = CHUNK_SIZE + TAG_SIZE;
-    let mut hasher = sha2::Sha256::new();
-    let mut size = 0u64;
-    let mut index = 0u32;
-    let mut current = Vec::with_capacity(ENCRYPTED_CHUNK_SIZE);
-    let mut next = Vec::with_capacity(ENCRYPTED_CHUNK_SIZE);
-
-    fill(source, &mut current, ENCRYPTED_CHUNK_SIZE).map_err(io_error)?;
-    loop {
-        if current.len() == ENCRYPTED_CHUNK_SIZE {
-            fill(source, &mut next, ENCRYPTED_CHUNK_SIZE).map_err(io_error)?;
-        } else {
-            next.clear();
-        }
-        let last = next.is_empty();
-
-        cipher
-            .decrypt_in_place(&nonce(&prefix, index, last), &header, &mut current)
-            .map_err(|_| VaultError::Corrupt)?;
-        hasher.update(&current);
-        size += current.len() as u64;
-        out.write_all(&current).map_err(io_error)?;
-
-        if last {
-            break;
-        }
-        std::mem::swap(&mut current, &mut next);
-        index = index.checked_add(1).ok_or(VaultError::Corrupt)?;
+    if !is_plain_absolute(destination) {
+        return Err(VaultError::UnsafeDestination);
     }
 
-    Ok((Sha256::from_bytes(hasher.finalize().into()), size))
+    let parent = destination.parent().ok_or(VaultError::UnsafeDestination)?;
+    let mut folders = Vec::new();
+    // The root of the volume is not checked: it cannot be a link.
+    for folder in parent
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
+        let handle = File::options()
+            .access_mode(win::FILE_READ_ATTRIBUTES)
+            .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE)
+            .custom_flags(win::FILE_FLAG_BACKUP_SEMANTICS | win::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(folder)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => VaultError::MissingFolder,
+                _ => io_error(error),
+            })?;
+        let metadata = handle.metadata().map_err(io_error)?;
+        if metadata.file_attributes() & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(VaultError::UnsafeDestination);
+        }
+        if !metadata.is_dir() {
+            return Err(VaultError::MissingFolder);
+        }
+        folders.push(handle);
+    }
+
+    let file = File::options()
+        .access_mode(win::GENERIC_READ | win::GENERIC_WRITE | win::DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(destination)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => VaultError::DestinationExists,
+            io::ErrorKind::NotFound => VaultError::MissingFolder,
+            _ => io_error(error),
+        })?;
+    Ok((file, folders))
+}
+
+/// True for an absolute path to a file with no `.` or `..` in it.
+///
+/// Checked on the text: splitting a path into components drops a `.` in the
+/// middle, and a `\\?\` path hands `..` over as an ordinary name.
+fn is_plain_absolute(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let body = text.strip_prefix(r"\\?\").unwrap_or(text);
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !body
+            .split(['\\', '/'])
+            .any(|segment| segment == "." || segment == "..")
+        && path
+            .components()
+            .all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
+}
+
+#[cfg(not(windows))]
+fn create_restored(destination: &Path) -> Result<(File, Vec<File>), VaultError> {
+    if !is_plain_absolute(destination) {
+        return Err(VaultError::UnsafeDestination);
+    }
+    let file = File::create_new(destination).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => VaultError::DestinationExists,
+        _ => io_error(error),
+    })?;
+    Ok((file, Vec::new()))
+}
+
+#[cfg(windows)]
+mod win {
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    /// Needed to open a folder.
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// Opens a link itself instead of its target.
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
-
-    /// The standard antivirus test file, split so that this source file is
-    /// not itself detected.
-    fn eicar() -> Vec<u8> {
-        let mut content = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR".to_vec();
-        content.extend_from_slice(b"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
-        content
-    }
+    use sha2::Digest;
 
     /// Stand-in for a malicious program in tests that write it to disk.
     /// EICAR cannot be used there: the resident antivirus blocks reading it
     /// back (os error 225).
     fn fake_program() -> Vec<u8> {
         let mut content = b"MZ\x90\x00 fake program used by the quarantine tests ".to_vec();
-        content.extend(pattern(300));
+        content.extend((0..300).map(|i| (i % 251) as u8));
         content
     }
 
     fn sha(content: &[u8]) -> Sha256 {
         Sha256::from_bytes(sha2::Sha256::digest(content).into())
-    }
-
-    fn cipher(key: u8) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new(&Key::from([key; KEY_SIZE]))
-    }
-
-    fn encrypted(content: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        encrypt(&cipher(1), &mut &content[..], &mut out).unwrap();
-        out
-    }
-
-    fn decrypted(stored: &[u8]) -> Result<Vec<u8>, VaultError> {
-        let mut out = Vec::new();
-        decrypt(&cipher(1), &mut &stored[..], &mut out)?;
-        Ok(out)
-    }
-
-    /// Content that does not repeat with the chunk size.
-    fn pattern(size: usize) -> Vec<u8> {
-        (0..size).map(|i| (i % 251) as u8).collect()
-    }
-
-    #[test]
-    fn content_of_any_size_round_trips() {
-        let sizes = [
-            0,
-            1,
-            CHUNK_SIZE - 1,
-            CHUNK_SIZE,
-            CHUNK_SIZE + 1,
-            3 * CHUNK_SIZE,
-            3 * CHUNK_SIZE + 77,
-        ];
-
-        for size in sizes {
-            let content = pattern(size);
-            let mut stored = Vec::new();
-
-            let (sha256, read) = encrypt(&cipher(1), &mut &content[..], &mut stored).unwrap();
-
-            let chunks = size.div_ceil(CHUNK_SIZE).max(1);
-            assert_eq!(
-                stored.len(),
-                HEADER_SIZE + size + chunks * TAG_SIZE,
-                "{size}"
-            );
-            assert_eq!(sha256, sha(&content), "{size}");
-            assert_eq!(read, size as u64);
-            assert_eq!(decrypted(&stored).as_deref(), Ok(&content[..]), "{size}");
-        }
-    }
-
-    #[test]
-    fn the_stored_form_does_not_show_the_content() {
-        let content = eicar();
-
-        let stored = encrypted(&content);
-
-        assert!(stored.starts_with(b"OGQV"));
-        assert!(
-            !stored
-                .windows(8)
-                .any(|window| content.windows(8).any(|w| w == window))
-        );
-    }
-
-    #[test]
-    fn the_same_content_is_stored_differently_each_time() {
-        let content = eicar();
-
-        assert_ne!(encrypted(&content), encrypted(&content));
-    }
-
-    #[test]
-    fn any_altered_byte_is_detected() {
-        let stored = encrypted(&pattern(CHUNK_SIZE + 500));
-        let positions = [
-            0,                            // the mark
-            MAGIC.len() - 1,              // the version
-            MAGIC.len() + 3,              // the nonce
-            HEADER_SIZE,                  // first chunk
-            HEADER_SIZE + CHUNK_SIZE + 3, // tag of the first chunk
-            stored.len() - TAG_SIZE - 1,  // last chunk
-            stored.len() - 1,             // tag of the last chunk
-        ];
-
-        for position in positions {
-            let mut altered = stored.clone();
-            altered[position] ^= 0x01;
-
-            assert_eq!(decrypted(&altered), Err(VaultError::Corrupt), "{position}");
-        }
-    }
-
-    #[test]
-    fn a_shortened_or_lengthened_copy_is_detected() {
-        let stored = encrypted(&pattern(2 * CHUNK_SIZE + 500));
-        let first_chunk_end = HEADER_SIZE + CHUNK_SIZE + TAG_SIZE;
-        let second_chunk_end = first_chunk_end + CHUNK_SIZE + TAG_SIZE;
-
-        let mut lengthened = stored.clone();
-        lengthened.extend_from_slice(&[0; 40]);
-        let cases = [
-            &stored[..0],
-            &stored[..HEADER_SIZE - 1],
-            &stored[..HEADER_SIZE],
-            // Cut exactly between chunks: every remaining chunk is intact.
-            &stored[..first_chunk_end],
-            &stored[..second_chunk_end],
-            &stored[..stored.len() - 1],
-            &lengthened[..],
-        ];
-
-        for case in cases {
-            assert_eq!(decrypted(case), Err(VaultError::Corrupt), "{}", case.len());
-        }
-    }
-
-    #[test]
-    fn chunks_cannot_be_swapped() {
-        let stored = encrypted(&pattern(3 * CHUNK_SIZE));
-        let chunk = CHUNK_SIZE + TAG_SIZE;
-        let mut swapped = stored.clone();
-        let (first, second) = swapped[HEADER_SIZE..].split_at_mut(chunk);
-        first.swap_with_slice(&mut second[..chunk]);
-
-        assert_eq!(decrypted(&swapped), Err(VaultError::Corrupt));
-    }
-
-    #[test]
-    fn another_key_cannot_read_the_copy() {
-        let stored = encrypted(&eicar());
-
-        let result = decrypt(&cipher(2), &mut &stored[..], &mut Vec::new());
-
-        assert_eq!(result, Err(VaultError::Corrupt));
     }
 
     fn vault(dir: &TestDir) -> FsQuarantineVault {
@@ -530,10 +394,17 @@ mod tests {
     }
 
     fn read_copy(vault: &FsQuarantineVault, name: &str) -> Result<Vec<u8>, VaultError> {
-        let mut stored = File::open(vault.path_of(name).unwrap()).unwrap();
         let mut out = Vec::new();
-        decrypt(&vault.cipher, &mut stored, &mut out)?;
+        vault.read_copy(&vault.path_of(name).unwrap(), &mut out)?;
         Ok(out)
+    }
+
+    /// Isolates a file and removes the original, as a quarantine does.
+    fn quarantined(vault: &FsQuarantineVault, path: &Path, content: &[u8]) -> String {
+        let isolated = vault.isolate(path, &sha(content)).unwrap();
+        let name = isolated.vault_name().to_owned();
+        isolated.remove_original().unwrap();
+        name
     }
 
     #[test]
@@ -554,7 +425,7 @@ mod tests {
         assert_eq!(read_copy(&vault, &name).unwrap(), content);
 
         let stored = fs::read(vault.path_of(&name).unwrap()).unwrap();
-        assert!(!stored.starts_with(b"MZ"));
+        assert!(stored.starts_with(MARK));
         assert!(
             !stored
                 .windows(8)
@@ -617,13 +488,7 @@ mod tests {
     fn the_key_is_kept_between_openings() {
         let dir = TestDir::new();
         let path = dir.write("evil.exe", b"malware");
-        let name = {
-            let isolated = vault(&dir).isolate(&path, &sha(b"malware")).unwrap();
-            let name = isolated.vault_name().to_owned();
-            // Leaves the copy in place, as a successful quarantine would.
-            std::mem::forget(isolated);
-            name
-        };
+        let name = quarantined(&vault(&dir), &path, b"malware");
 
         let reopened = vault(&dir);
 
@@ -646,9 +511,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.write("evil.exe", b"malware");
         let vault = vault(&dir);
-        let isolated = vault.isolate(&path, &sha(b"malware")).unwrap();
-        let name = isolated.vault_name().to_owned();
-        std::mem::forget(isolated);
+        let name = quarantined(&vault, &path, b"malware");
 
         assert_eq!(vault.delete(&name), Ok(()));
         assert!(copies(&dir).is_empty());
@@ -658,10 +521,11 @@ mod tests {
     /// The name comes from the database, which could have been tampered
     /// with: it must not reach files that are not copies.
     #[test]
-    fn deleting_only_accepts_names_given_by_the_vault() {
+    fn only_names_given_by_the_vault_are_accepted() {
         let dir = TestDir::new();
         let outside = dir.write("state.db", b"important");
         let vault = vault(&dir);
+        let destination = dir.path().join("restored.db");
         let forged = [
             r"..\state.db",
             "../state.db",
@@ -674,9 +538,130 @@ mod tests {
 
         for name in forged {
             assert_eq!(vault.delete(name), Err(VaultError::NotFound), "{name}");
+            let restored = vault.restore(name, &sha(b"important"), &destination);
+            assert!(matches!(restored, Err(VaultError::NotFound)), "{name}");
         }
         assert_eq!(fs::read(outside).unwrap(), b"important");
         assert!(dir.path().join("quarantine").join(KEY_FILE).exists());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn restoring_writes_the_original_content_and_keeps_the_copy() {
+        let dir = TestDir::new();
+        let content = fake_program();
+        let path = dir.write("downloads/tool.exe", &content);
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, &content);
+        assert!(!path.exists());
+
+        let restored = vault.restore(&name, &sha(&content), &path).unwrap();
+        restored.keep();
+
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(copies(&dir), [name]);
+    }
+
+    #[test]
+    fn an_undone_restore_leaves_nothing_behind() {
+        let dir = TestDir::new();
+        let path = dir.write("tool.exe", b"program");
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, b"program");
+
+        vault
+            .restore(&name, &sha(b"program"), &path)
+            .unwrap()
+            .undo();
+
+        assert!(!path.exists());
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    #[test]
+    fn an_existing_file_is_never_overwritten() {
+        let dir = TestDir::new();
+        let path = dir.write("tool.exe", b"program");
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, b"program");
+        fs::write(&path, b"a new file with the same name").unwrap();
+
+        let result = vault.restore(&name, &sha(b"program"), &path).map(|_| ());
+
+        assert_eq!(result, Err(VaultError::DestinationExists));
+        assert_eq!(fs::read(&path).unwrap(), b"a new file with the same name");
+    }
+
+    #[test]
+    fn a_missing_folder_is_reported() {
+        let dir = TestDir::new();
+        let path = dir.write("gone/tool.exe", b"program");
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, b"program");
+        fs::remove_dir(dir.path().join("gone")).unwrap();
+
+        let result = vault.restore(&name, &sha(b"program"), &path).map(|_| ());
+
+        assert_eq!(result, Err(VaultError::MissingFolder));
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        let dir = TestDir::new();
+        let path = dir.write("tool.exe", b"program");
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, b"program");
+
+        // Built as text: joining `..` to a `\\?\` path resolves it at once.
+        let plain = dir.path().to_str().unwrap();
+        let plain = plain.strip_prefix(r"\\?\").unwrap_or(plain);
+        for destination in [
+            PathBuf::from("tool.exe"),
+            PathBuf::from(format!(r"{plain}\sub\..\tool.exe")),
+            PathBuf::from(format!(r"{plain}\.\tool.exe")),
+        ] {
+            let result = vault
+                .restore(&name, &sha(b"program"), &destination)
+                .map(|_| ());
+
+            assert_eq!(
+                result,
+                Err(VaultError::UnsafeDestination),
+                "{destination:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_copy_is_reported_and_nothing_is_left_behind() {
+        let dir = TestDir::new();
+        let content = fake_program();
+        let path = dir.write("tool.exe", &content);
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, &content);
+        let copy = vault.path_of(&name).unwrap();
+        let mut stored = fs::read(&copy).unwrap();
+        let last = stored.len() - 1;
+        stored[last] ^= 0x01;
+        fs::write(&copy, stored).unwrap();
+
+        let result = vault.restore(&name, &sha(&content), &path).map(|_| ());
+
+        assert_eq!(result, Err(VaultError::Corrupt));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_copy_with_another_hash_than_recorded_is_corrupt() {
+        let dir = TestDir::new();
+        let path = dir.write("tool.exe", b"program");
+        let vault = vault(&dir);
+        let name = quarantined(&vault, &path, b"program");
+
+        let result = vault.restore(&name, &sha(b"other"), &path).map(|_| ());
+
+        assert_eq!(result, Err(VaultError::Corrupt));
+        assert!(!path.exists());
     }
 
     #[cfg(windows)]
@@ -709,11 +694,7 @@ mod tests {
             fs::set_permissions(&path, permissions).unwrap();
             let vault = vault(&dir);
 
-            vault
-                .isolate(&path, &sha(b"malware"))
-                .unwrap()
-                .remove_original()
-                .unwrap();
+            quarantined(&vault, &path, b"malware");
 
             assert!(!path.exists());
             assert_eq!(copies(&dir).len(), 1);
@@ -804,6 +785,68 @@ mod tests {
 
             assert!(result.is_err());
             assert!(dir.path().join("real").join("file.txt").exists());
+        }
+
+        /// Threat AM-04: after the quarantine, the folder of the original is
+        /// replaced by a junction to a sensitive folder, so that restoring
+        /// plants the file there. The restore refuses the path.
+        #[test]
+        fn restoring_through_a_junction_is_refused() {
+            let dir = TestDir::new();
+            let path = dir.write("downloads/payload.dll", b"payload");
+            dir.write("system/keep.txt", b"system folder");
+            let vault = vault(&dir);
+            let name = quarantined(&vault, &path, b"payload");
+
+            let downloads = dir.path().join("downloads");
+            fs::remove_dir(&downloads).unwrap();
+            create_junction(&downloads, &dir.path().join("system"));
+            let result = vault.restore(&name, &sha(b"payload"), &path).map(|_| ());
+
+            assert_eq!(result, Err(VaultError::UnsafeDestination));
+            assert!(!dir.path().join("system").join("payload.dll").exists());
+        }
+
+        /// The same attack with the junction higher up the path.
+        #[test]
+        fn a_junction_anywhere_in_the_path_is_refused() {
+            let dir = TestDir::new();
+            let path = dir.write("users/ana/downloads/payload.dll", b"payload");
+            dir.write("system/ana/downloads/keep.txt", b"system folder");
+            let vault = vault(&dir);
+            let name = quarantined(&vault, &path, b"payload");
+
+            let users = dir.path().join("users");
+            fs::rename(&users, dir.path().join("old-users")).unwrap();
+            create_junction(&users, &dir.path().join("system"));
+            let result = vault.restore(&name, &sha(b"payload"), &path).map(|_| ());
+
+            assert_eq!(result, Err(VaultError::UnsafeDestination));
+            assert!(
+                !dir.path()
+                    .join("system")
+                    .join("ana")
+                    .join("downloads")
+                    .join("payload.dll")
+                    .exists()
+            );
+        }
+
+        /// While a restore is writing, the folders of the destination cannot
+        /// be swapped either.
+        #[test]
+        fn the_folders_of_a_restored_file_cannot_be_swapped_meanwhile() {
+            let dir = TestDir::new();
+            let path = dir.write("downloads/tool.exe", b"program");
+            let vault = vault(&dir);
+            let name = quarantined(&vault, &path, b"program");
+
+            let (file, folders) = create_restored(&path).unwrap();
+            let rename = fs::rename(dir.path().join("downloads"), dir.path().join("moved"));
+            drop((file, folders));
+
+            assert!(rename.is_err());
+            vault.delete(&name).unwrap();
         }
     }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "og-infra-update"
+description = "OxideGuard AV signature installation: verification, atomic activation and precompiled rules."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+og-domain.workspace = true
+og-infra-fs.workspace = true
+og-infra-yara.workspace = true
+og-signatures.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true

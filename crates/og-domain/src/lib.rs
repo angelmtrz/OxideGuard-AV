@@ -11,6 +11,7 @@ mod file;
 mod hash;
 mod quarantine;
 mod scan;
+mod signatures;
 mod time;
 
 pub use cache::{CacheError, CleanCache, SignatureSetId};
@@ -25,7 +26,11 @@ pub use file::{FileIdentity, FileReader, OpenedFile, ReadError};
 pub use hash::{HashBlocklist, Sha256};
 pub use quarantine::{
     IsolatedFile, NewQuarantineItem, QuarantineId, QuarantineItem, QuarantineStatus,
-    QuarantineStore, QuarantineVault, VaultError, is_system_path,
+    QuarantineStore, QuarantineVault, RestoredFile, VaultError, is_system_path,
 };
 pub use scan::{Detection, ScanEngine, ScanError, Verdict};
+pub use signatures::{
+    InstallError, InstalledFiles, PackageInfo, SignatureInstaller, SignatureVersion,
+    SignatureVersionStore,
+};
 pub use time::Timestamp;

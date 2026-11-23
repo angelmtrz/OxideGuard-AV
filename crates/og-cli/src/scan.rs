@@ -7,14 +7,16 @@ use og_application::{
     FileReport, ManageExclusions, QuarantineError, QuarantineFile, QuarantineRequest, ScanFile,
     ScanFileError, SharedExclusions, detection_event, signature_set_id,
 };
-use og_domain::{EventData, EventKind, EventLog, ReadError, ScanError, Severity, VaultError};
+use og_domain::{
+    EventData, EventKind, EventLog, ReadError, ScanError, Severity, SignatureSetId, VaultError,
+};
 use og_infra_fs::{FsFileReader, MemoryHashBlocklist, WalkEvent, load_rule_sources, walk_files};
 use og_infra_sqlite::{SqliteCleanCache, StateDb};
 use og_infra_yara::YaraEngine;
 
 use crate::EXIT_ERROR;
 use crate::args::ScanOptions;
-use crate::data::{now, open_state, open_vault};
+use crate::data::{load_installed, now, open_state, open_vault};
 
 /// Exit code when at least one threat was found.
 const EXIT_THREATS: u8 = 1;
@@ -177,17 +179,20 @@ fn quarantine_failure(error: &QuarantineError) -> String {
 /// Loads the signatures and assembles the use case. The error is a message
 /// for the user.
 fn build(options: &ScanOptions) -> Result<(ScanFile, Option<Store>), String> {
-    let sources = load_rule_sources(&options.rules).map_err(|error| error.to_string())?;
-    let engine = YaraEngine::from_sources(sources.iter().map(|source| source.text.as_str()))
-        .map_err(|error| format!("las reglas YARA no compilan\n{error}"))?;
+    let state = options.data_dir.as_deref().map(open_state).transpose()?;
 
-    let hash_list = match &options.hashes {
-        Some(path) => {
-            std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?
+    let (engine, blocklist, signatures) = match (&options.rules, &options.data_dir, &state) {
+        (Some(rules), _, _) => signatures_from_files(rules, options.hashes.as_deref())?,
+        (None, Some(data_dir), Some(state)) => {
+            let (version, loaded) = load_installed(data_dir, state)?;
+            println!(
+                "Firmas instaladas: version {} ({} reglas)",
+                version.version, version.rules_count
+            );
+            (loaded.engine, loaded.blocklist, loaded.signature_set)
         }
-        None => String::new(),
+        _ => return Err("faltan las reglas".to_owned()),
     };
-    let blocklist = MemoryHashBlocklist::parse(&hash_list).map_err(|error| error.to_string())?;
 
     let mut scan_file = ScanFile::new(
         Arc::new(FsFileReader::new(options.max_size)),
@@ -195,9 +200,8 @@ fn build(options: &ScanOptions) -> Result<(ScanFile, Option<Store>), String> {
         Arc::new(engine),
     );
 
-    let store = match &options.data_dir {
-        Some(data_dir) => {
-            let state = open_state(data_dir)?;
+    let store = match (&options.data_dir, state) {
+        (Some(data_dir), Some(state)) => {
             let exclusions = SharedExclusions::default();
             let manage = ManageExclusions::new(state.clone(), exclusions.clone())
                 .map_err(|error| error.to_string())?;
@@ -217,21 +221,13 @@ fn build(options: &ScanOptions) -> Result<(ScanFile, Option<Store>), String> {
             };
             Some(Store { state, quarantine })
         }
-        None => None,
+        _ => None,
     };
 
     let Some(cache_path) = &options.cache else {
         return Ok((scan_file, store));
     };
 
-    // The fingerprint covers everything that can change a verdict, so a
-    // verdict cached with other rules or another hash list is not reused.
-    let signatures = signature_set_id(
-        sources
-            .iter()
-            .map(|source| source.text.as_bytes())
-            .chain([hash_list.as_bytes()]),
-    );
     let opened = SqliteCleanCache::open(cache_path)
         .map_err(|error| format!("{}: {error}", cache_path.display()))?;
     if opened.recreated && !options.quiet {
@@ -247,6 +243,34 @@ fn build(options: &ScanOptions) -> Result<(ScanFile, Option<Store>), String> {
         scan_file.with_cache(Arc::new(opened.cache), signatures),
         store,
     ))
+}
+
+/// Compiles rules from files and reads a hash list, if given.
+fn signatures_from_files(
+    rules: &Path,
+    hashes: Option<&Path>,
+) -> Result<(YaraEngine, MemoryHashBlocklist, SignatureSetId), String> {
+    let sources = load_rule_sources(rules).map_err(|error| error.to_string())?;
+    let engine = YaraEngine::from_sources(sources.iter().map(|source| source.text.as_str()))
+        .map_err(|error| format!("las reglas YARA no compilan\n{error}"))?;
+
+    let hash_list = match hashes {
+        Some(path) => {
+            std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?
+        }
+        None => String::new(),
+    };
+    let blocklist = MemoryHashBlocklist::parse(&hash_list).map_err(|error| error.to_string())?;
+
+    // The fingerprint covers everything that can change a verdict, so a
+    // verdict cached with other rules or another hash list is not reused.
+    let signatures = signature_set_id(
+        sources
+            .iter()
+            .map(|source| source.text.as_bytes())
+            .chain([hash_list.as_bytes()]),
+    );
+    Ok((engine, blocklist, signatures))
 }
 
 fn skip(summary: &mut Summary, options: &ScanOptions, path: &Path, reason: &str) {

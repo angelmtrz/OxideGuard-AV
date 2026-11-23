@@ -31,6 +31,8 @@ fn main() -> ExitCode {
         Ok(Command::Exclusions(data_dir, command)) => manage::exclusions(&data_dir, &command),
         Ok(Command::Events(options)) => manage::events(&options),
         Ok(Command::Quarantine(data_dir, command)) => manage::quarantine(&data_dir, &command),
+        Ok(Command::Update { data_dir, package }) => manage::update(&data_dir, &package),
+        Ok(Command::Signatures(data_dir)) => manage::signatures(&data_dir),
         Err(message) => {
             eprintln!("og-cli: {message}\n\n{}", args::USAGE);
             ExitCode::from(EXIT_ERROR)

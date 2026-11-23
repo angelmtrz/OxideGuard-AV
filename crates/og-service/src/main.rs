@@ -6,6 +6,7 @@
 
 mod core;
 mod log;
+mod signatures;
 #[cfg(windows)]
 mod windows;
 
@@ -21,6 +22,8 @@ Uso:
   og-service uninstall              Detener y eliminar el servicio (requiere administrador)
   og-service console [--data-dir <RUTA>]
                                     Ejecutar en esta consola hasta pulsar Intro
+  og-service compile-signatures --data-dir <RUTA>
+                                    Uso interno: recompilar las firmas en uso
   og-service --help                 Mostrar esta ayuda
   og-service --version              Mostrar la version";
 
@@ -45,6 +48,9 @@ fn main() -> ExitCode {
         ["uninstall"] => report(manage(Management::Uninstall)),
         ["console"] => report(console(core::default_data_dir())),
         ["console", "--data-dir", dir] => report(console(PathBuf::from(dir))),
+        [signatures::COMPILE_COMMAND, "--data-dir", dir] => {
+            report(signatures::compile(&PathBuf::from(dir)))
+        }
         _ => usage_error("argumentos no reconocidos"),
     }
 }

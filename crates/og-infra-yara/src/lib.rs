@@ -9,6 +9,13 @@ use og_domain::{Detection, ScanEngine, ScanError};
 /// Default limit for a single scan (RNF-05).
 pub const DEFAULT_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Identifies the engine that compiled a set of rules. Saved rules are only
+/// valid for the engine that saved them; this goes into the seal of the
+/// saved file, so a file from another engine version is recompiled.
+///
+/// Must match the version of `yara-x` in Cargo.lock; a test checks it.
+pub const ENGINE_ID: &str = "yara-x 1.23.0";
+
 /// One or more rule sources failed to compile.
 ///
 /// Holds every error found, not just the first, so a signature package can be
@@ -70,6 +77,26 @@ impl YaraEngine {
     /// Number of rules in the compiled set.
     pub fn rule_count(&self) -> usize {
         self.rules.iter().count()
+    }
+
+    /// The compiled rules in the engine's own binary form, so they can be
+    /// loaded later without compiling again (HU-56).
+    pub fn serialize(&self) -> Result<Vec<u8>, String> {
+        self.rules.serialize().map_err(|error| error.to_string())
+    }
+
+    /// Loads rules saved with [`YaraEngine::serialize`] by this same engine
+    /// version (see [`ENGINE_ID`]).
+    ///
+    /// The engine decodes the bytes without checking where they came from,
+    /// so they must only come from a file this program sealed: the caller
+    /// is responsible for that (see RUSTSEC-2025-0141 in `deny.toml`).
+    pub fn from_serialized(bytes: &[u8]) -> Result<Self, String> {
+        let rules = yara_x::Rules::deserialize(bytes).map_err(|error| error.to_string())?;
+        Ok(Self {
+            rules,
+            timeout: DEFAULT_SCAN_TIMEOUT,
+        })
     }
 
     /// Replaces the per-scan time limit.

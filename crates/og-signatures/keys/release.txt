@@ -1,0 +1,15 @@
+# Public keys that sign OxideGuard signature packages.
+#
+# One key per line: <id> <public key as 64 hexadecimal digits>.
+# Keep two keys, the active one and a reserve, so a compromised key can be
+# replaced without a program update (docs/04-plan.md, update channel).
+#
+# The private keys never enter this repository. Generate each pair on an
+# offline machine with:
+#
+#   og-sigtool keygen --id <id> --out <private key file>
+#
+# and add here only the line it prints.
+#
+# While this list is empty, release builds accept no package. Debug builds
+# also trust the public test key from og_signatures::testing.

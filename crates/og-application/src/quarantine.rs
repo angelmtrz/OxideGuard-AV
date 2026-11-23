@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use og_domain::{
@@ -221,11 +221,165 @@ impl DeleteQuarantined {
     }
 }
 
+/// A quarantined file to give back.
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreRequest<'a> {
+    pub id: QuarantineId,
+    /// Where to write it. `None` means its original path.
+    pub destination: Option<&'a Path>,
+    /// Who asked: the SID of the administrator when it is known.
+    pub actor: &'a str,
+    pub at: Timestamp,
+}
+
+/// A file that left the quarantine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    pub item: QuarantineItem,
+    pub destination: PathBuf,
+    /// False if the copy could not be removed from the vault. It is no
+    /// longer referenced and only takes space.
+    pub copy_removed: bool,
+}
+
+/// Why a quarantined item was not restored. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreQuarantinedError {
+    NotFound,
+    NotInQuarantine(QuarantineStatus),
+    /// With [`VaultError::Corrupt`], the item is now marked as corrupt.
+    Vault(VaultError),
+    Store(StoreError),
+}
+
+impl fmt::Display for RestoreQuarantinedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RestoreQuarantinedError::NotFound => f.write_str("no such quarantined item"),
+            RestoreQuarantinedError::NotInQuarantine(status) => {
+                write!(f, "the item is not in quarantine: {}", status.as_str())
+            }
+            RestoreQuarantinedError::Vault(error) => error.fmt(f),
+            RestoreQuarantinedError::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for RestoreQuarantinedError {}
+
+impl From<StoreError> for RestoreQuarantinedError {
+    fn from(error: StoreError) -> Self {
+        RestoreQuarantinedError::Store(error)
+    }
+}
+
+/// Use case: give a quarantined file back (RF-05, CU-03 A1).
+///
+/// Checking that the caller is an administrator, and writing with the
+/// caller's identity rather than the service's, is the job of whoever
+/// receives the request: the vault writes with the identity of the process
+/// that calls it.
+///
+/// The restored file is detected again on the next scan unless its hash is
+/// excluded; offering that is up to the caller.
+pub struct RestoreQuarantined {
+    vault: Arc<dyn QuarantineVault>,
+    store: Arc<dyn QuarantineStore>,
+}
+
+impl RestoreQuarantined {
+    pub fn new(vault: Arc<dyn QuarantineVault>, store: Arc<dyn QuarantineStore>) -> Self {
+        Self { vault, store }
+    }
+
+    pub fn execute(
+        &self,
+        request: RestoreRequest<'_>,
+    ) -> Result<Restored, RestoreQuarantinedError> {
+        let item = self
+            .store
+            .get(request.id)?
+            .ok_or(RestoreQuarantinedError::NotFound)?;
+        if item.status != QuarantineStatus::Quarantined {
+            return Err(RestoreQuarantinedError::NotInQuarantine(item.status));
+        }
+        let destination = request
+            .destination
+            .map_or_else(|| PathBuf::from(&item.original_path), Path::to_path_buf);
+
+        let restored = match self
+            .vault
+            .restore(&item.vault_name, &item.sha256, &destination)
+        {
+            Ok(restored) => restored,
+            Err(VaultError::Corrupt) => {
+                // CU-03 A3: the item can never be recovered, so it says so.
+                let event = EventData {
+                    file_path: Some(item.original_path.clone()),
+                    sha256: Some(item.sha256),
+                    threat_name: Some(item.threat_name.clone()),
+                    actor: Some(request.actor.to_owned()),
+                    action: Some("restore_failed".to_owned()),
+                    details: Some("the copy in the vault is damaged".to_owned()),
+                    ..EventData::new(request.at, EventKind::Error, Severity::Warning)
+                };
+                self.store
+                    .resolve(request.id, QuarantineStatus::Corrupt, request.at, &event)?;
+                return Err(RestoreQuarantinedError::Vault(VaultError::Corrupt));
+            }
+            Err(error) => return Err(RestoreQuarantinedError::Vault(error)),
+        };
+
+        let destination_text = destination.display().to_string();
+        let details = (destination_text != item.original_path)
+            .then(|| format!("original path: {}", item.original_path));
+        // Putting a detected file back weakens the protection.
+        let event = EventData {
+            file_path: Some(destination_text),
+            sha256: Some(item.sha256),
+            threat_name: Some(item.threat_name.clone()),
+            actor: Some(request.actor.to_owned()),
+            action: Some("restored".to_owned()),
+            details,
+            ..EventData::new(request.at, EventKind::Detection, Severity::Warning)
+        };
+        match self
+            .store
+            .resolve(request.id, QuarantineStatus::Restored, request.at, &event)
+        {
+            Ok(true) => restored.keep(),
+            Ok(false) => {
+                restored.undo();
+                return Err(RestoreQuarantinedError::NotFound);
+            }
+            Err(error) => {
+                restored.undo();
+                return Err(RestoreQuarantinedError::Store(error));
+            }
+        }
+
+        let copy_removed = matches!(
+            self.vault.delete(&item.vault_name),
+            Ok(()) | Err(VaultError::NotFound)
+        );
+        Ok(Restored {
+            item: QuarantineItem {
+                status: QuarantineStatus::Restored,
+                resolved_at: Some(request.at),
+                ..item
+            },
+            destination,
+            copy_removed,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use og_domain::IsolatedFile;
+    use og_domain::{IsolatedFile, RestoredFile};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -261,6 +415,7 @@ mod tests {
         isolate: Result<(), VaultError>,
         removal: Result<(), VaultError>,
         delete: Result<(), VaultError>,
+        restore: Result<(), VaultError>,
     }
 
     impl FakeVault {
@@ -270,7 +425,22 @@ mod tests {
                 isolate: Ok(()),
                 removal: Ok(()),
                 delete: Ok(()),
+                restore: Ok(()),
             }
+        }
+    }
+
+    struct FakeRestored {
+        journal: Journal,
+    }
+
+    impl RestoredFile for FakeRestored {
+        fn keep(self: Box<Self>) {
+            self.journal.lock().unwrap().push("keep".to_owned());
+        }
+
+        fn undo(self: Box<Self>) {
+            self.journal.lock().unwrap().push("undo".to_owned());
         }
     }
 
@@ -295,13 +465,29 @@ mod tests {
                 .push(format!("delete {vault_name}"));
             self.delete.clone()
         }
+
+        fn restore(
+            &self,
+            _vault_name: &str,
+            _expected: &Sha256,
+            destination: &Path,
+        ) -> Result<Box<dyn RestoredFile>, VaultError> {
+            self.journal
+                .lock()
+                .unwrap()
+                .push(format!("restore {}", destination.display()));
+            self.restore.clone()?;
+            Ok(Box::new(FakeRestored {
+                journal: self.journal.clone(),
+            }))
+        }
     }
 
     #[derive(Default)]
     struct FakeStore {
         items: Mutex<Vec<QuarantineItem>>,
         events: Mutex<Vec<EventData>>,
-        failing: bool,
+        failing: AtomicBool,
     }
 
     impl QuarantineStore for FakeStore {
@@ -310,7 +496,7 @@ mod tests {
             item: &NewQuarantineItem,
             event: &EventData,
         ) -> Result<QuarantineId, StoreError> {
-            if self.failing {
+            if self.failing.load(Ordering::SeqCst) {
                 return Err(StoreError("broken".to_owned()));
             }
             let mut items = self.items.lock().unwrap();
@@ -345,7 +531,7 @@ mod tests {
             at: Timestamp,
             event: &EventData,
         ) -> Result<bool, StoreError> {
-            if self.failing {
+            if self.failing.load(Ordering::SeqCst) {
                 return Err(StoreError("broken".to_owned()));
             }
             let mut items = self.items.lock().unwrap();
@@ -439,7 +625,7 @@ mod tests {
     fn if_the_record_fails_the_copy_is_discarded_and_the_original_stays() {
         let vault = Arc::new(FakeVault::working());
         let store = Arc::new(FakeStore {
-            failing: true,
+            failing: AtomicBool::new(true),
             ..FakeStore::default()
         });
         let use_case = QuarantineFile::new(vault.clone(), store);
@@ -586,5 +772,182 @@ mod tests {
             store.get(id).unwrap().unwrap().status,
             QuarantineStatus::Quarantined
         );
+    }
+
+    const ADMIN: &str = "S-1-5-21-1-2-3-500";
+
+    fn restore_request(id: QuarantineId, destination: Option<&Path>) -> RestoreRequest<'_> {
+        RestoreRequest {
+            id,
+            destination,
+            actor: ADMIN,
+            at: now(),
+        }
+    }
+
+    #[test]
+    fn restoring_writes_the_file_records_it_and_removes_the_copy() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+
+        let restored = RestoreQuarantined::new(vault.clone(), store.clone())
+            .execute(restore_request(id, None))
+            .unwrap();
+
+        assert_eq!(
+            journal(&vault),
+            [
+                r"restore C:\data\evil.exe",
+                "keep",
+                "delete 0123456789abcdef0123456789abcdef"
+            ]
+        );
+        assert_eq!(restored.destination, PathBuf::from(r"C:\data\evil.exe"));
+        assert!(restored.copy_removed);
+        assert_eq!(restored.item.status, QuarantineStatus::Restored);
+        assert_eq!(store.get(id).unwrap().unwrap(), restored.item);
+
+        let events = store.events.lock().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.kind, EventKind::Detection);
+        assert_eq!(last.severity, Severity::Warning);
+        assert_eq!(last.action.as_deref(), Some("restored"));
+        assert_eq!(last.actor.as_deref(), Some(ADMIN));
+        assert_eq!(last.details, None);
+    }
+
+    #[test]
+    fn another_destination_is_recorded_with_the_original_path() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        let elsewhere = Path::new(r"D:\recuperados\evil.exe");
+
+        RestoreQuarantined::new(vault, store.clone())
+            .execute(restore_request(id, Some(elsewhere)))
+            .unwrap();
+
+        let events = store.events.lock().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.file_path.as_deref(), Some(r"D:\recuperados\evil.exe"));
+        assert_eq!(
+            last.details.as_deref(),
+            Some(r"original path: C:\data\evil.exe")
+        );
+    }
+
+    #[test]
+    fn a_refused_destination_changes_nothing() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        let vault = Arc::new(FakeVault {
+            restore: Err(VaultError::UnsafeDestination),
+            ..FakeVault::working()
+        });
+        let events_before = store.events.lock().unwrap().len();
+
+        let result = RestoreQuarantined::new(vault.clone(), store.clone())
+            .execute(restore_request(id, None));
+
+        assert_eq!(
+            result,
+            Err(RestoreQuarantinedError::Vault(
+                VaultError::UnsafeDestination
+            ))
+        );
+        assert_eq!(
+            store.get(id).unwrap().unwrap().status,
+            QuarantineStatus::Quarantined
+        );
+        assert_eq!(store.events.lock().unwrap().len(), events_before);
+        assert_eq!(journal(&vault), [r"restore C:\data\evil.exe"]);
+    }
+
+    #[test]
+    fn a_damaged_copy_marks_the_item_as_corrupt() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        let vault = Arc::new(FakeVault {
+            restore: Err(VaultError::Corrupt),
+            ..FakeVault::working()
+        });
+
+        let result =
+            RestoreQuarantined::new(vault, store.clone()).execute(restore_request(id, None));
+
+        assert_eq!(
+            result,
+            Err(RestoreQuarantinedError::Vault(VaultError::Corrupt))
+        );
+        assert_eq!(
+            store.get(id).unwrap().unwrap().status,
+            QuarantineStatus::Corrupt
+        );
+        let events = store.events.lock().unwrap();
+        assert_eq!(
+            events.last().unwrap().action.as_deref(),
+            Some("restore_failed")
+        );
+    }
+
+    #[test]
+    fn if_the_record_fails_the_restored_file_is_removed() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        store.failing.store(true, Ordering::SeqCst);
+
+        let result = RestoreQuarantined::new(vault.clone(), store.clone())
+            .execute(restore_request(id, None));
+
+        assert!(matches!(result, Err(RestoreQuarantinedError::Store(_))));
+        assert_eq!(journal(&vault), [r"restore C:\data\evil.exe", "undo"]);
+        assert_eq!(
+            store.get(id).unwrap().unwrap().status,
+            QuarantineStatus::Quarantined
+        );
+    }
+
+    #[test]
+    fn an_item_already_restored_or_deleted_is_refused() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        let use_case = RestoreQuarantined::new(vault.clone(), store);
+        use_case.execute(restore_request(id, None)).unwrap();
+        vault.journal.lock().unwrap().clear();
+
+        let again = use_case.execute(restore_request(id, None));
+        let unknown = use_case.execute(restore_request(QuarantineId(99), None));
+
+        assert_eq!(
+            again,
+            Err(RestoreQuarantinedError::NotInQuarantine(
+                QuarantineStatus::Restored
+            ))
+        );
+        assert_eq!(unknown, Err(RestoreQuarantinedError::NotFound));
+        assert!(journal(&vault).is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_is_reported() {
+        let vault = Arc::new(FakeVault::working());
+        let store = Arc::new(FakeStore::default());
+        let id = quarantined(&vault, &store);
+        let vault = Arc::new(FakeVault {
+            delete: Err(VaultError::Io("locked".to_owned())),
+            ..FakeVault::working()
+        });
+
+        let restored = RestoreQuarantined::new(vault, store)
+            .execute(restore_request(id, None))
+            .unwrap();
+
+        assert!(!restored.copy_removed);
+        assert_eq!(restored.item.status, QuarantineStatus::Restored);
     }
 }

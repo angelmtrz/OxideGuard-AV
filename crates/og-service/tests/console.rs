@@ -143,6 +143,86 @@ fn a_damaged_vault_key_stops_the_start_and_is_left_untouched() {
     assert_eq!(fs::read(&key).unwrap(), b"short");
 }
 
+/// Installs a signature package signed with the test key, which debug
+/// builds trust, into a data folder.
+fn install_signatures(dir: &TestDir) {
+    use og_application::UpdateSignatures;
+    use og_domain::Timestamp;
+    use og_signatures::testing::{TEST_KEY_ID, test_signing_key};
+    use og_signatures::{PartData, build_package, trusted_keys};
+    use std::sync::Arc;
+
+    fs::create_dir_all(&dir.0).unwrap();
+    let package = build_package(
+        5,
+        Timestamp::parse("2026-11-23T10:00:00Z").unwrap(),
+        TEST_KEY_ID,
+        &test_signing_key(),
+        &[PartData {
+            name: "rules/core.yar".to_owned(),
+            data: br#"rule Service_Test { strings: $m = "SERVICE-TEST" condition: $m }"#.to_vec(),
+        }],
+    )
+    .unwrap();
+    let state = Arc::new(og_infra_sqlite::StateDb::open(&dir.0.join("state.db")).unwrap());
+    let folder =
+        og_infra_update::SignatureFolder::open(&dir.0.join("signatures"), trusted_keys()).unwrap();
+    UpdateSignatures::new(Arc::new(folder), state.clone(), state)
+        .execute(&package, Timestamp::parse("2026-11-23T11:00:00Z").unwrap())
+        .unwrap();
+}
+
+#[test]
+fn without_signatures_it_starts_and_says_so() {
+    let dir = TestDir::new("no-signatures");
+
+    let run = run_console(&dir);
+
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let log = fs::read_to_string(dir.0.join("service.log")).unwrap();
+    assert!(log.contains("no signatures installed"), "{log}");
+}
+
+/// HU-56: the service loads the compiled rules of the version in use.
+#[test]
+fn installed_signatures_are_loaded_at_start() {
+    let dir = TestDir::new("signatures");
+    install_signatures(&dir);
+
+    let run = run_console(&dir);
+
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let log = fs::read_to_string(dir.0.join("service.log")).unwrap();
+    assert!(log.contains("signatures version 5 loaded in"), "{log}");
+    assert!(log.contains("(1 rules)"), "{log}");
+    assert!(!log.contains("rebuilding"), "{log}");
+}
+
+/// HU-56: damaged compiled rules are discarded and rebuilt by a separate
+/// process, then loaded.
+#[test]
+fn damaged_compiled_rules_are_rebuilt_by_the_helper() {
+    let dir = TestDir::new("rebuild");
+    install_signatures(&dir);
+    let compiled = dir
+        .0
+        .join("signatures")
+        .join("0000000005")
+        .join("rules.sealed");
+    fs::write(&compiled, b"tampered").unwrap();
+
+    let run = run_console(&dir);
+
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let log = fs::read_to_string(dir.0.join("service.log")).unwrap();
+    assert!(
+        log.contains("compiled rules unusable, rebuilding them"),
+        "{log}"
+    );
+    assert!(log.contains("signatures version 5 loaded in"), "{log}");
+    assert_ne!(fs::read(&compiled).unwrap(), b"tampered");
+}
+
 #[test]
 fn unknown_arguments_exit_with_2() {
     let output = Command::new(env!("CARGO_BIN_EXE_og-service"))

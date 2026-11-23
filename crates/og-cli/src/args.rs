@@ -8,7 +8,7 @@ use og_domain::{
 
 pub const USAGE: &str = "\
 Uso:
-  og-cli scan <RUTA> --rules <RUTA> [opciones]
+  og-cli scan <RUTA> (--rules <RUTA> | --data-dir <CARPETA>) [opciones]
   og-cli check-rules --rules <RUTA> [--wait]
   og-cli exclusions list --data-dir <CARPETA>
   og-cli exclusions add <TIPO> <VALOR> --data-dir <CARPETA> [--note <TEXTO>]
@@ -16,11 +16,16 @@ Uso:
   og-cli events --data-dir <CARPETA> [filtros] [--csv <ARCHIVO>]
   og-cli quarantine list --data-dir <CARPETA>
   og-cli quarantine delete <ID> --data-dir <CARPETA>
+  og-cli quarantine restore <ID> --data-dir <CARPETA> [--to <RUTA>] [--exclude-hash]
+  og-cli update --package <ARCHIVO> --data-dir <CARPETA>
+  og-cli signatures --data-dir <CARPETA>
 
 scan: analiza un archivo, o todos los archivos de una carpeta y sus
 subcarpetas. No sigue enlaces simbolicos ni uniones.
 
-  --rules <RUTA>       Archivo de reglas YARA, o carpeta con archivos .yar/.yara
+  --rules <RUTA>       Archivo de reglas YARA, o carpeta con archivos .yar/.yara.
+                       Sin esta opcion se usan las firmas instaladas en
+                       --data-dir
   --hashes <ARCHIVO>   Lista de malware conocido: una linea por hash, con el
                        formato <sha256> <nombre de la amenaza>
   --max-size-mb <N>    No analizar archivos de mas de N MB (por defecto 100)
@@ -55,7 +60,16 @@ events: muestra el historial, del mas reciente al mas antiguo.
   --csv <ARCHIVO>      Exportar todos los eventos del filtro a CSV en lugar
                        de mostrarlos
 
-quarantine: lista los archivos en cuarentena o elimina uno definitivamente.
+quarantine: lista los archivos en cuarentena, elimina uno definitivamente o
+lo restaura. Restaurar requiere una consola de administrador; el archivo
+vuelve a su ruta original, o a --to, que no debe existir. Se rechaza una
+ruta que atraviese enlaces o uniones. Con --exclude-hash se excluye ademas
+su hash, para que no se vuelva a detectar.
+
+update: instala un paquete de firmas firmado. Solo se acepta una version
+superior a la instalada; si algo falla, sigue en uso la anterior.
+
+signatures: muestra la version de firmas en uso.
 
 Opciones generales:
   --help               Mostrar esta ayuda
@@ -78,12 +92,15 @@ pub enum Command {
     Exclusions(PathBuf, ExclusionCommand),
     Events(EventsOptions),
     Quarantine(PathBuf, QuarantineCommand),
+    Update { data_dir: PathBuf, package: PathBuf },
+    Signatures(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScanOptions {
     pub target: PathBuf,
-    pub rules: PathBuf,
+    /// Rule files. `None` means the signatures installed in `data_dir`.
+    pub rules: Option<PathBuf>,
     pub hashes: Option<PathBuf>,
     /// Size limit per file, in bytes.
     pub max_size: u64,
@@ -125,6 +142,11 @@ pub struct EventsOptions {
 pub enum QuarantineCommand {
     List,
     Delete(QuarantineId),
+    Restore {
+        id: QuarantineId,
+        to: Option<PathBuf>,
+        exclude_hash: bool,
+    },
 }
 
 /// Parses the arguments after the program name. The error is a message for
@@ -138,7 +160,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     let command = match command.to_str() {
         Some("--help" | "-h") => return Ok(Command::Help),
         Some("--version" | "-V") => return Ok(Command::Version),
-        Some(name @ ("scan" | "check-rules" | "exclusions" | "events" | "quarantine")) => name,
+        Some(
+            name @ ("scan" | "check-rules" | "exclusions" | "events" | "quarantine" | "update"
+            | "signatures"),
+        ) => name,
         _ => return Err(format!("comando desconocido: {}", command.display())),
     };
 
@@ -150,6 +175,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         "check-rules" => parse_check_rules(parsed),
         "exclusions" => parse_exclusions(parsed),
         "events" => parse_events(parsed),
+        "update" => parse_update(parsed),
+        "signatures" => parse_signatures(parsed),
         _ => parse_quarantine(parsed),
     }
 }
@@ -194,6 +221,8 @@ impl Parsed {
                 ],
                 &[],
             ),
+            "quarantine" => (&["--data-dir", "--to"], &["--exclude-hash"]),
+            "update" => (&["--data-dir", "--package"], &[]),
             _ => (&["--data-dir"], &[]),
         };
 
@@ -271,6 +300,14 @@ fn parse_scan(parsed: Parsed) -> Result<Command, String> {
     if quarantine && data_dir.is_none() {
         return Err("--quarantine necesita --data-dir".to_owned());
     }
+    let rules = parsed.path("--rules");
+    if rules.is_none() && data_dir.is_none() {
+        return Err("falta --rules con las reglas YARA, o --data-dir con firmas instaladas".into());
+    }
+    let hashes = parsed.path("--hashes");
+    if rules.is_none() && hashes.is_some() {
+        return Err("--hashes solo se admite con --rules".to_owned());
+    }
 
     Ok(Command::Scan(ScanOptions {
         target: parsed
@@ -278,10 +315,8 @@ fn parse_scan(parsed: Parsed) -> Result<Command, String> {
             .first()
             .map(PathBuf::from)
             .ok_or("falta la ruta que se quiere analizar")?,
-        rules: parsed
-            .path("--rules")
-            .ok_or("falta --rules con las reglas YARA")?,
-        hashes: parsed.path("--hashes"),
+        rules,
+        hashes,
         max_size: max_size_mb.saturating_mul(1024 * 1024),
         cache: parsed.path("--cache"),
         data_dir,
@@ -374,9 +409,33 @@ fn parse_quarantine(parsed: Parsed) -> Result<Command, String> {
     let command = match positional.as_slice() {
         ["list"] => QuarantineCommand::List,
         ["delete", id] => QuarantineCommand::Delete(QuarantineId(parse_id(id)?)),
-        _ => return Err("uso: quarantine list | delete <ID>".to_owned()),
+        ["restore", id] => QuarantineCommand::Restore {
+            id: QuarantineId(parse_id(id)?),
+            to: parsed.path("--to"),
+            exclude_hash: parsed.flag("--exclude-hash"),
+        },
+        _ => return Err("uso: quarantine list | delete <ID> | restore <ID>".to_owned()),
     };
+    let restore_options = parsed.values.contains_key("--to") || parsed.flag("--exclude-hash");
+    if restore_options && !matches!(command, QuarantineCommand::Restore { .. }) {
+        return Err("--to y --exclude-hash solo se admiten con restore".to_owned());
+    }
     Ok(Command::Quarantine(data_dir, command))
+}
+
+fn parse_update(parsed: Parsed) -> Result<Command, String> {
+    parsed.at_most(0)?;
+    Ok(Command::Update {
+        data_dir: parsed.data_dir()?,
+        package: parsed
+            .path("--package")
+            .ok_or("falta --package con el paquete de firmas")?,
+    })
+}
+
+fn parse_signatures(parsed: Parsed) -> Result<Command, String> {
+    parsed.at_most(0)?;
+    Ok(Command::Signatures(parsed.data_dir()?))
 }
 
 fn parse_id(text: &str) -> Result<i64, String> {
@@ -402,7 +461,7 @@ mod tests {
             command,
             Command::Scan(ScanOptions {
                 target: PathBuf::from("C:\\data"),
-                rules: PathBuf::from("rules"),
+                rules: Some(PathBuf::from("rules")),
                 hashes: None,
                 max_size: 100 * 1024 * 1024,
                 cache: None,
@@ -437,7 +496,7 @@ mod tests {
             command,
             Command::Scan(ScanOptions {
                 target: PathBuf::from("target"),
-                rules: PathBuf::from("rules"),
+                rules: Some(PathBuf::from("rules")),
                 hashes: Some(PathBuf::from("hashes.txt")),
                 max_size: 5 * 1024 * 1024,
                 cache: Some(PathBuf::from("cache.db")),
@@ -558,6 +617,56 @@ mod tests {
     }
 
     #[test]
+    fn restore_update_and_signatures_are_parsed() {
+        let data = PathBuf::from("data");
+        assert_eq!(
+            parse_str(&[
+                "quarantine",
+                "restore",
+                "3",
+                "--to",
+                r"D:\recuperado.exe",
+                "--exclude-hash",
+                "--data-dir",
+                "data"
+            ]),
+            Ok(Command::Quarantine(
+                data.clone(),
+                QuarantineCommand::Restore {
+                    id: QuarantineId(3),
+                    to: Some(PathBuf::from(r"D:\recuperado.exe")),
+                    exclude_hash: true,
+                }
+            ))
+        );
+        assert_eq!(
+            parse_str(&["update", "--package", "p.ogsig", "--data-dir", "data"]),
+            Ok(Command::Update {
+                data_dir: data.clone(),
+                package: PathBuf::from("p.ogsig"),
+            })
+        );
+        assert_eq!(
+            parse_str(&["signatures", "--data-dir", "data"]),
+            Ok(Command::Signatures(data))
+        );
+    }
+
+    #[test]
+    fn scan_without_rules_uses_the_installed_signatures() {
+        let command = parse_str(&["scan", "target", "--data-dir", "data"]).unwrap();
+
+        assert!(matches!(
+            command,
+            Command::Scan(ScanOptions {
+                rules: None,
+                data_dir: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn help_and_version_are_recognized() {
         assert_eq!(parse_str(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_str(&["scan", "--help"]), Ok(Command::Help));
@@ -568,7 +677,7 @@ mod tests {
 
     #[test]
     fn invalid_command_lines_are_rejected() {
-        let invalid: [&[&str]; 25] = [
+        let invalid: [&[&str]; 30] = [
             &[],
             &["delete"],
             &["scan"],
@@ -593,7 +702,19 @@ mod tests {
             &["events", "--data-dir", "d", "--kind", "virus"],
             &["events", "--data-dir", "d", "--limit", "0"],
             &["quarantine", "delete", "0", "--data-dir", "d"],
-            &["quarantine", "restore", "1", "--data-dir", "d"],
+            &["quarantine", "restore", "--data-dir", "d"],
+            &["quarantine", "list", "--to", "x", "--data-dir", "d"],
+            &[
+                "quarantine",
+                "delete",
+                "1",
+                "--exclude-hash",
+                "--data-dir",
+                "d",
+            ],
+            &["scan", "target", "--data-dir", "d", "--hashes", "h.txt"],
+            &["update", "--data-dir", "d"],
+            &["update", "--package", "p", "extra", "--data-dir", "d"],
         ];
 
         for args in invalid {

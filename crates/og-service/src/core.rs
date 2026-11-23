@@ -6,6 +6,7 @@ use std::time::Instant;
 use og_application::{ManageExclusions, SharedExclusions};
 use og_infra_fs::FsQuarantineVault;
 use og_infra_sqlite::{SqliteCleanCache, StateDb};
+use og_infra_update::LoadedSignatures;
 
 use crate::log::Log;
 
@@ -27,6 +28,8 @@ pub struct Core {
     _cache: SqliteCleanCache,
     _vault: FsQuarantineVault,
     _exclusions: ManageExclusions,
+    // `None` when no signatures are installed or they could not be loaded.
+    _signatures: Option<LoadedSignatures>,
 }
 
 impl Core {
@@ -80,6 +83,8 @@ impl Core {
         let vault = FsQuarantineVault::open(&data_dir.join("quarantine"))
             .map_err(|error| fail(format!("no se pudo abrir la cuarentena: {error}")))?;
 
+        let signatures = crate::signatures::load(data_dir, &state, &log);
+
         log.write(&format!("ready in {} ms", started.elapsed().as_millis()));
         Ok(Self {
             log,
@@ -87,6 +92,7 @@ impl Core {
             _cache: cache.cache,
             _vault: vault,
             _exclusions: exclusions,
+            _signatures: signatures,
         })
     }
 

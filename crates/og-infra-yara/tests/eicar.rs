@@ -75,3 +75,45 @@ fn every_broken_source_is_reported_and_no_engine_is_built() {
 
     assert_eq!(error.messages.len(), 2);
 }
+
+/// HU-56: saved rules give the same engine back.
+#[test]
+fn serialized_rules_detect_the_same() {
+    let bytes = engine().serialize().unwrap();
+
+    let loaded = YaraEngine::from_serialized(&bytes).unwrap();
+
+    assert_eq!(loaded.rule_count(), 1);
+    assert_eq!(
+        loaded.scan(&eicar_file()).unwrap()[0].rule,
+        "EICAR_Test_File"
+    );
+}
+
+#[test]
+fn damaged_serialized_rules_are_an_error() {
+    let mut bytes = engine().serialize().unwrap();
+    bytes.truncate(bytes.len() / 2);
+
+    assert!(YaraEngine::from_serialized(&bytes).is_err());
+    assert!(YaraEngine::from_serialized(b"not rules").is_err());
+}
+
+/// The engine id seals saved rules to one yara-x version. If it fell out of
+/// step with Cargo.lock, rules saved by an older engine would be loaded by a
+/// newer one.
+#[test]
+fn the_engine_id_matches_the_locked_yara_x_version() {
+    let lock = include_str!("../../../Cargo.lock");
+    let entry = lock
+        .split("[[package]]")
+        .find(|entry| entry.contains("\nname = \"yara-x\"\n"))
+        .expect("yara-x is in Cargo.lock");
+    let version = entry
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap();
+
+    assert_eq!(og_infra_yara::ENGINE_ID, format!("yara-x {version}"));
+}
