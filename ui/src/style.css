@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+/* Follows the Windows light or dark theme (accessibility, docs/03-ui.md). */
+:root {
+  color-scheme: light dark;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  @apply bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100;
+}
+
+/* Keyboard focus is always visible. */
+:focus-visible {
+  outline: 2px solid var(--color-sky-500);
+  outline-offset: 2px;
+}

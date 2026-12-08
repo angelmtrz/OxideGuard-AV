@@ -3,3 +3,9 @@
 # Working notes kept out of the repository.
 /antivirus.md
 /antivirus.original.md
+
+# Interface
+ui/node_modules/
+ui/dist/
+ui/src-tauri/target/
+ui/src-tauri/gen/

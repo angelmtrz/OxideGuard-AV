@@ -1,0 +1,33 @@
+[package]
+name = "oxideguard-ui"
+description = "OxideGuard AV window: Tauri backend that talks to the service."
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+# Its own workspace, outside the service's (see the root Cargo.toml).
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+og-infra-ipc = { path = "../../crates/og-infra-ipc" }
+og-infra-windows = { path = "../../crates/og-infra-windows" }
+og-proto = { path = "../../crates/og-proto" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "=2.12.7", features = [] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[dev-dependencies]
+serde_json = "1"

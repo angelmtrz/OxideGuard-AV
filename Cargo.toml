@@ -1,5 +1,8 @@
 [workspace]
 resolver = "3"
+# The interface builds on its own: it needs Node and WebView2, which the
+# service and its tests do not.
+exclude = ["ui"]
 members = [
     "crates/og-domain",
     "crates/og-application",

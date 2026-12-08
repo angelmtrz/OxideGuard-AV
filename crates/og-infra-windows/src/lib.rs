@@ -10,6 +10,8 @@ use std::io;
 #[cfg(windows)]
 mod delete;
 #[cfg(windows)]
+mod elevate;
+#[cfg(windows)]
 mod http;
 #[cfg(windows)]
 mod ntfs;
@@ -17,6 +19,49 @@ mod ntfs;
 mod pipe;
 #[cfg(windows)]
 mod token;
+
+/// Runs a program with administrator rights and waits for it to end.
+///
+/// Windows asks the user for consent first (UAC); if they decline, the
+/// error is `ERROR_CANCELLED` (1223). The program has no window, so its
+/// output is lost: only the exit code comes back.
+#[cfg(windows)]
+pub fn run_elevated(program: &std::path::Path, args: &[&str]) -> io::Result<u32> {
+    elevate::run_elevated(program, args)
+}
+
+/// The error Windows gives when the user declines to elevate.
+pub const ERROR_CANCELLED: i32 = 1223;
+
+/// Quotes one argument so that the program receives it unchanged, following
+/// the rules Windows programs use to split their command line.
+pub fn quote_argument(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        return arg.to_owned();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                quoted.push(c);
+            }
+        }
+    }
+    // Backslashes before the closing quote are doubled too.
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
+}
 
 /// A GET request, already split into its parts.
 #[derive(Debug, Clone)]

@@ -1,0 +1,44 @@
+# Same rules as the service (../../deny.toml), for the interface's own tree.
+# Only the Windows build is audited: the GTK crates Tauri uses on Linux are
+# never compiled into this product.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+# cargo-deny configuration: dependency audit run in CI (HU-01).
+
+[advisories]
+# Fail on any known vulnerability or unmaintained crate in the dependency tree.
+yanked = "deny"
+# Accepted advisories. Both come from yara-x and have no fixed release to
+# move to. Review each one whenever yara-x is upgraded.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Timing side channel in RSA private-key operations. yara-x only verifies Authenticode signatures with public keys, so no private key is ever handled." },
+    { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained. yara-x uses it to serialize compiled rules; OxideGuard compiles rules from signed sources and never loads serialized rules from an untrusted origin." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no replacement yet. It is only a build dependency of yara-x-proto, used to generate code at compile time; it is not part of the shipped binaries." },
+]
+
+[licenses]
+# Licenses accepted for a product with a paid edition. Anything else fails CI
+# and must be reviewed before being added here.
+allow = [
+    "MPL-2.0",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Our own crates depend on each other by path, without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

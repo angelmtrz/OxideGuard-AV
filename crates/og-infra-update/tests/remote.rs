@@ -122,15 +122,10 @@ fn something_else_than_an_index_is_refused() {
 
 #[test]
 fn an_unreachable_server_is_a_network_error() {
-    // Nothing listens on this port once the listener is gone.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Port 1 is reserved and nothing listens on it. A port freed by another
+    // listener would not do: a test server running at the same time could
+    // take it and answer.
+    let result = fetch_index(&SourceUrl::parse("http://127.0.0.1:1/latest.txt").unwrap());
 
-    let result =
-        fetch_index(&SourceUrl::parse(&format!("http://127.0.0.1:{port}/latest.txt")).unwrap());
-
-    assert!(matches!(result, Err(FetchError::Network(_))));
+    assert!(matches!(result, Err(FetchError::Network(_))), "{result:?}");
 }
