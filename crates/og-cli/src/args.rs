@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use og_domain::{
-    EventFilter, EventKind, ExclusionId, ExclusionKind, QuarantineId, Severity, Timestamp,
+    EventFilter, EventKind, ExclusionId, ExclusionKind, QuarantineId, ScanKind, Severity, Timestamp,
 };
 
 pub const USAGE: &str = "\
@@ -21,6 +21,8 @@ Uso:
   og-cli signatures --data-dir <CARPETA>
   og-cli settings update-url (<URL> | --clear) --data-dir <CARPETA>
   og-cli service status | update [--pipe <NOMBRE>]
+  og-cli service scan quick | full | custom <RUTA>...
+  og-cli service scan pause | resume | cancel | status
   og-cli service exclusions add <TIPO> <VALOR> [--note <TEXTO>]
   og-cli service exclusions remove <ID>
   og-cli service quarantine delete <ID>
@@ -137,6 +139,13 @@ pub enum ServiceCommand {
     },
     RemoveExclusion(ExclusionId),
     DeleteQuarantined(QuarantineId),
+    StartScan {
+        kind: ScanKind,
+        paths: Vec<String>,
+    },
+    /// `pause`, `resume` or `cancel`.
+    ControlScan(String),
+    ScanProgress,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -495,6 +504,22 @@ fn parse_service(parsed: Parsed) -> Result<Command, String> {
         ["quarantine", "delete", id] => {
             ServiceCommand::DeleteQuarantined(QuarantineId(parse_id(id)?))
         }
+        ["scan", "quick"] => ServiceCommand::StartScan {
+            kind: ScanKind::Quick,
+            paths: Vec::new(),
+        },
+        ["scan", "full"] => ServiceCommand::StartScan {
+            kind: ScanKind::Full,
+            paths: Vec::new(),
+        },
+        ["scan", "custom", paths @ ..] if !paths.is_empty() => ServiceCommand::StartScan {
+            kind: ScanKind::Custom,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        },
+        ["scan", action @ ("pause" | "resume" | "cancel")] => {
+            ServiceCommand::ControlScan((*action).to_owned())
+        }
+        ["scan", "status"] => ServiceCommand::ScanProgress,
         _ => {
             return Err(
                 "uso: service status | update | exclusions add <TIPO> <VALOR> | \
@@ -714,6 +739,40 @@ mod tests {
                 QuarantineCommand::Delete(QuarantineId(7))
             ))
         );
+    }
+
+    #[test]
+    fn service_scan_commands_are_parsed() {
+        let service = |args: &[&str]| match parse_str(args) {
+            Ok(Command::Service { command, .. }) => Ok(command),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+
+        assert_eq!(
+            service(&["service", "scan", "quick"]),
+            Ok(ServiceCommand::StartScan {
+                kind: ScanKind::Quick,
+                paths: Vec::new(),
+            })
+        );
+        assert_eq!(
+            service(&["service", "scan", "custom", r"C:\a", r"D:\b"]),
+            Ok(ServiceCommand::StartScan {
+                kind: ScanKind::Custom,
+                paths: vec![r"C:\a".to_owned(), r"D:\b".to_owned()],
+            })
+        );
+        assert_eq!(
+            service(&["service", "scan", "pause"]),
+            Ok(ServiceCommand::ControlScan("pause".to_owned()))
+        );
+        assert_eq!(
+            service(&["service", "scan", "status"]),
+            Ok(ServiceCommand::ScanProgress)
+        );
+        assert!(service(&["service", "scan", "custom"]).is_err());
+        assert!(service(&["service", "scan", "deep"]).is_err());
     }
 
     #[test]

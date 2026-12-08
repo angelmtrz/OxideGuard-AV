@@ -17,4 +17,4 @@ pub use reader::{DEFAULT_MAX_FILE_SIZE, FsFileReader};
 pub use sealed::{KeyFile, SealError, SealingKey};
 pub use signatures::{MemoryHashBlocklist, RuleSource, SignatureError, load_rule_sources};
 pub use vault::FsQuarantineVault;
-pub use walk::{WalkEvent, walk_files};
+pub use walk::{WalkEvent, walk_files, walk_files_while};

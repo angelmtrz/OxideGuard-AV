@@ -18,6 +18,8 @@ mod ntfs;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
+mod system;
+#[cfg(windows)]
 mod token;
 
 /// Runs a program with administrator rights and waits for it to end.
@@ -61,6 +63,28 @@ pub fn quote_argument(arg: &str) -> String {
     quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
     quoted.push('"');
     quoted
+}
+
+/// The root of every local fixed disk, such as `C:\`, for a full scan.
+/// Removable, network and optical drives are left out.
+#[cfg(windows)]
+pub fn fixed_drives() -> Vec<std::path::PathBuf> {
+    system::fixed_drives()
+}
+
+/// The profile folder of a user, by SID, as Windows records it. `None` if
+/// the SID is malformed or has no profile on this machine.
+#[cfg(windows)]
+pub fn user_profile(sid: &str) -> Option<std::path::PathBuf> {
+    system::user_profile(sid)
+}
+
+/// Lowers the CPU and disk priority of the calling thread, so a scan does
+/// not slow down what the user is doing (CU-02). Returns false if Windows
+/// refused.
+#[cfg(windows)]
+pub fn enter_background_mode() -> bool {
+    system::enter_background_mode()
 }
 
 /// A GET request, already split into its parts.

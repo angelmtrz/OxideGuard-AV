@@ -7,6 +7,7 @@
 mod core;
 mod ipc;
 mod log;
+mod scans;
 mod signatures;
 mod updates;
 #[cfg(windows)]
@@ -51,7 +52,7 @@ fn main() -> ExitCode {
         ["install"] => report(manage(Management::Install)),
         ["uninstall"] => report(manage(Management::Uninstall)),
         ["console", options @ ..] => match console_options(options) {
-            Some((data_dir, pipe)) => report(console(data_dir, &pipe)),
+            Some(options) => report(console(&options)),
             None => usage_error("opciones de console no reconocidas"),
         },
         [
@@ -93,28 +94,43 @@ fn report(result: Result<(), String>) -> ExitCode {
 
 /// Runs the service in the foreground, for development and tests.
 /// `--data-dir` and `--pipe`, in any order, each at most once.
-fn console_options(options: &[&str]) -> Option<(PathBuf, String)> {
+struct ConsoleOptions {
+    data_dir: PathBuf,
+    pipe: String,
+    /// Debug builds only: every client counts as an elevated administrator,
+    /// so tests can exercise the protected operations without elevation.
+    trust_clients: bool,
+}
+
+fn console_options(options: &[&str]) -> Option<ConsoleOptions> {
     let mut data_dir = None;
     let mut pipe = None;
+    let mut trust_clients = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         let slot = match *option {
             "--data-dir" => &mut data_dir,
             "--pipe" => &mut pipe,
+            "--test-trust-clients" if cfg!(debug_assertions) => {
+                trust_clients = true;
+                continue;
+            }
             _ => return None,
         };
         if slot.replace(*rest.next()?).is_some() {
             return None;
         }
     }
-    Some((
-        data_dir.map_or_else(core::default_data_dir, PathBuf::from),
-        pipe.unwrap_or(og_proto::PIPE_NAME).to_owned(),
-    ))
+    Some(ConsoleOptions {
+        data_dir: data_dir.map_or_else(core::default_data_dir, PathBuf::from),
+        pipe: pipe.unwrap_or(og_proto::PIPE_NAME).to_owned(),
+        trust_clients,
+    })
 }
 
-fn console(data_dir: PathBuf, pipe: &str) -> Result<(), String> {
-    let core = core::Core::start(&data_dir, pipe)?;
+fn console(options: &ConsoleOptions) -> Result<(), String> {
+    let data_dir = &options.data_dir;
+    let core = core::Core::start(data_dir, &options.pipe, options.trust_clients)?;
 
     // Written without `println!`, which panics if the console has gone away:
     // losing the console must not bring the service down.

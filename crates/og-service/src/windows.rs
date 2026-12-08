@@ -58,7 +58,7 @@ fn run_service() -> windows_service::Result<()> {
     let status = service_control_handler::register(SERVICE_NAME, handler)?;
 
     status.set_service_status(pending(ServiceState::StartPending))?;
-    let Ok(core) = Core::start(&default_data_dir(), og_proto::PIPE_NAME) else {
+    let Ok(core) = Core::start(&default_data_dir(), og_proto::PIPE_NAME, false) else {
         status.set_service_status(stopped(ServiceExitCode::ServiceSpecific(EXIT_START_FAILED)))?;
         return Ok(());
     };

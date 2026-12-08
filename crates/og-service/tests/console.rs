@@ -261,12 +261,17 @@ mod pipe {
 
     impl Running {
         fn start(dir: &TestDir) -> Self {
+            Self::start_with(dir, &[])
+        }
+
+        fn start_with(dir: &TestDir, extra: &[&str]) -> Self {
             let mut child = Command::new(env!("CARGO_BIN_EXE_og-service"))
                 .arg("console")
                 .arg("--data-dir")
                 .arg(&dir.0)
                 .arg("--pipe")
                 .arg(dir.pipe())
+                .args(extra)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -496,6 +501,188 @@ mod pipe {
         assert!(!after.stale);
         assert_eq!(second.outcome(), UpdateOutcome::UpToDate);
         assert!(!dir.0.join("downloads").join("6.ogsig").exists());
+        service.stop();
+    }
+
+    // ----- HU-19: on-demand scan jobs -----
+
+    use og_proto::{ControlScan, GetScanProgress, ScanProgress, StartScan};
+
+    fn start_scan(client: &mut PipeClient, kind: &str, paths: &[&str]) -> response::Body {
+        client
+            .call(request::Body::StartScan(StartScan {
+                kind: kind.to_owned(),
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            }))
+            .unwrap()
+    }
+
+    fn progress(client: &mut PipeClient) -> ScanProgress {
+        match client
+            .call(request::Body::GetScanProgress(GetScanProgress {}))
+            .unwrap()
+        {
+            response::Body::Scan(progress) => progress,
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+
+    fn control(client: &mut PipeClient, action: &str) -> response::Body {
+        client
+            .call(request::Body::ControlScan(ControlScan {
+                action: action.to_owned(),
+            }))
+            .unwrap()
+    }
+
+    /// Polls until the scan reaches one of `statuses`.
+    fn wait_for(client: &mut PipeClient, statuses: &[&str]) -> ScanProgress {
+        let started = Instant::now();
+        loop {
+            let progress = progress(client);
+            if statuses.contains(&progress.status.as_str()) {
+                return progress;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the scan is still {}",
+                progress.status
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A folder with clean files and one that the test signatures detect.
+    fn scan_target(name: &str, clean_files: usize) -> TestDir {
+        let target = TestDir::new(name);
+        fs::create_dir_all(target.0.join("sub")).unwrap();
+        for index in 0..clean_files {
+            fs::write(
+                target.0.join("sub").join(format!("clean{index}.txt")),
+                b"nothing",
+            )
+            .unwrap();
+        }
+        fs::write(target.0.join("evil.bin"), b"xx SERVICE-TEST xx").unwrap();
+        target
+    }
+
+    #[test]
+    fn a_custom_scan_quarantines_threats_and_is_recorded() {
+        let dir = TestDir::new("scan-custom");
+        install_signatures(&dir);
+        let target = scan_target("scan-custom-target", 5);
+        let service = Running::start_with(&dir, &["--test-trust-clients"]);
+        let mut client = service.client();
+
+        let started = start_scan(&mut client, "custom", &[target.0.to_str().unwrap()]);
+        let done = wait_for(&mut client, &["done", "failed", "cancelled"]);
+        let status = status(&mut client);
+
+        assert!(matches!(started, response::Body::Scan(_)), "{started:?}");
+        assert_eq!(done.status, "done");
+        assert_eq!(done.kind, "custom");
+        assert_eq!(done.files_scanned, 6);
+        assert_eq!(done.threats_found, 1);
+        assert!(done.finished_at.is_some());
+        assert!(!target.0.join("evil.bin").exists());
+        assert!(target.0.join("sub").join("clean0.txt").exists());
+        assert_eq!(status.quarantined_items, 1);
+        assert_eq!(status.scan.unwrap().job_id, done.job_id);
+        assert!(status.last_scan_at.is_some());
+        service.stop();
+    }
+
+    /// CU-02 A2: a paused scan stops moving, another cannot start meanwhile,
+    /// and a cancelled one keeps its partial results.
+    #[test]
+    fn a_scan_can_be_paused_resumed_and_cancelled() {
+        let dir = TestDir::new("scan-control");
+        install_signatures(&dir);
+        let target = scan_target("scan-control-target", 5_000);
+        let service = Running::start_with(&dir, &["--test-trust-clients"]);
+        let mut client = service.client();
+        let path = target.0.to_str().unwrap();
+
+        start_scan(&mut client, "custom", &[path]);
+        control(&mut client, "pause");
+        let paused = wait_for(&mut client, &["paused"]);
+        std::thread::sleep(Duration::from_millis(500));
+        let still = progress(&mut client);
+        let second = start_scan(&mut client, "custom", &[path]);
+        control(&mut client, "resume");
+        let resumed = wait_for(&mut client, &["running", "done"]);
+        control(&mut client, "cancel");
+        let cancelled = wait_for(&mut client, &["cancelled", "done"]);
+
+        assert_eq!(still.status, "paused");
+        assert_eq!(still.files_scanned, paused.files_scanned);
+        let response::Body::Error(refused) = second else {
+            panic!("a second scan started: {second:?}");
+        };
+        assert_eq!(refused.code(), ErrorCode::Rejected);
+        assert_ne!(resumed.status, "paused");
+        assert_eq!(
+            cancelled.status, "cancelled",
+            "the scan ended first: {cancelled:?}"
+        );
+        assert!(cancelled.files_scanned < 5_001);
+        service.stop();
+    }
+
+    #[test]
+    fn without_signatures_a_scan_is_refused() {
+        let dir = TestDir::new("scan-no-signatures");
+        let service = Running::start_with(&dir, &["--test-trust-clients"]);
+
+        let response = start_scan(&mut service.client(), "quick", &[]);
+
+        let response::Body::Error(failure) = response else {
+            panic!("a scan started without signatures: {response:?}");
+        };
+        assert_eq!(failure.code(), ErrorCode::Rejected);
+        service.stop();
+    }
+
+    /// AM-17: reading any path as SYSTEM is reserved to administrators.
+    #[test]
+    fn a_custom_scan_needs_an_elevated_administrator() {
+        if og_infra_windows::is_elevated() {
+            return;
+        }
+        let dir = TestDir::new("scan-custom-denied");
+        install_signatures(&dir);
+        let service = Running::start(&dir);
+
+        let response = start_scan(&mut service.client(), "custom", &[r"C:\Users"]);
+
+        let response::Body::Error(failure) = response else {
+            panic!("a standard user started a custom scan: {response:?}");
+        };
+        assert_eq!(failure.code(), ErrorCode::NotAuthorized);
+        service.stop();
+    }
+
+    #[test]
+    fn a_scan_interrupted_by_a_crash_is_marked_failed_at_start() {
+        use og_domain::{ScanJobStore, ScanKind, Timestamp};
+
+        let dir = TestDir::new("scan-interrupted");
+        fs::create_dir_all(&dir.0).unwrap();
+        og_infra_sqlite::StateDb::open(&dir.0.join("state.db"))
+            .unwrap()
+            .create(
+                ScanKind::Full,
+                None,
+                Timestamp::from_unix_seconds(1_795_000_000),
+            )
+            .unwrap();
+        let service = Running::start(&dir);
+
+        let last = progress(&mut service.client());
+
+        assert_eq!(last.status, "failed");
+        assert_eq!(last.kind, "full");
         service.stop();
     }
 }

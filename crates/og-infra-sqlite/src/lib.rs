@@ -14,6 +14,7 @@ mod connection;
 mod events;
 mod exclusions;
 mod quarantine;
+mod scan_jobs;
 mod settings;
 mod signature_versions;
 mod state;

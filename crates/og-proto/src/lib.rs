@@ -31,7 +31,10 @@ pub struct Request {
     /// Chosen by the client; the response carries it back.
     #[prost(uint64, tag = "2")]
     pub id: u64,
-    #[prost(oneof = "request::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17")]
+    #[prost(
+        oneof = "request::Body",
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+    )]
     pub body: Option<request::Body>,
 }
 
@@ -54,6 +57,12 @@ pub mod request {
         DeleteQuarantined(super::DeleteQuarantined),
         #[prost(message, tag = "17")]
         CheckForUpdates(super::CheckForUpdates),
+        #[prost(message, tag = "18")]
+        StartScan(super::StartScan),
+        #[prost(message, tag = "19")]
+        ControlScan(super::ControlScan),
+        #[prost(message, tag = "20")]
+        GetScanProgress(super::GetScanProgress),
     }
 }
 
@@ -113,11 +122,64 @@ pub struct DeleteQuarantined {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CheckForUpdates {}
 
+/// Starts an on-demand scan (HU-19). Only one runs at a time.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StartScan {
+    /// `quick`, `full` or `custom`.
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    /// Absolute paths, for a custom scan only.
+    #[prost(string, repeated, tag = "2")]
+    pub paths: Vec<String>,
+}
+
+/// Pauses, resumes or cancels the scan in progress.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlScan {
+    /// `pause`, `resume` or `cancel`.
+    #[prost(string, tag = "1")]
+    pub action: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetScanProgress {}
+
+/// Where a scan stands.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScanProgress {
+    #[prost(int64, tag = "1")]
+    pub job_id: i64,
+    /// `quick`, `full` or `custom`.
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    /// `running`, `paused`, `done`, `cancelled` or `failed`.
+    #[prost(string, tag = "3")]
+    pub status: String,
+    #[prost(uint64, tag = "4")]
+    pub files_scanned: u64,
+    #[prost(uint64, tag = "5")]
+    pub files_skipped: u64,
+    #[prost(uint64, tag = "6")]
+    pub threats_found: u64,
+    /// Only known while the scan runs.
+    #[prost(uint64, optional, tag = "7")]
+    pub quarantined: Option<u64>,
+    /// The file being scanned, while the scan runs.
+    #[prost(string, optional, tag = "8")]
+    pub current_path: Option<String>,
+    #[prost(string, tag = "9")]
+    pub started_at: String,
+    #[prost(string, optional, tag = "10")]
+    pub finished_at: Option<String>,
+    #[prost(uint64, tag = "11")]
+    pub elapsed_seconds: u64,
+}
+
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Response {
     #[prost(uint64, tag = "1")]
     pub id: u64,
-    #[prost(oneof = "response::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17")]
+    #[prost(oneof = "response::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
     pub body: Option<response::Body>,
 }
 
@@ -140,6 +202,8 @@ pub mod response {
         Error(super::Failure),
         #[prost(message, tag = "17")]
         Update(super::UpdateResult),
+        #[prost(message, tag = "18")]
+        Scan(super::ScanProgress),
     }
 }
 
@@ -160,6 +224,9 @@ pub struct Status {
     pub last_scan_at: Option<String>,
     #[prost(uint64, tag = "6")]
     pub quarantined_items: u64,
+    /// The scan in progress, or the last one if none is running.
+    #[prost(message, optional, tag = "7")]
+    pub scan: Option<ScanProgress>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

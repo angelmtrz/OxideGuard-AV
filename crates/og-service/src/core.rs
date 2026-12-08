@@ -31,6 +31,12 @@ pub struct Services {
     pub state: Arc<StateDb>,
     pub vault: Arc<FsQuarantineVault>,
     pub exclusions: ManageExclusions,
+    /// The exclusions in force, shared with the scans.
+    pub active_exclusions: SharedExclusions,
+    /// The clean-file cache, shared with the scans.
+    pub cache: Arc<SqliteCleanCache>,
+    /// The scan in progress, if any (HU-19).
+    pub scan: Mutex<Option<Arc<crate::scans::RunningScan>>>,
     /// `None` when no signatures are installed or they could not be loaded.
     /// Replaced whole when a new version is installed.
     pub signatures: RwLock<Option<Arc<LoadedSignatures>>>,
@@ -42,9 +48,6 @@ pub struct Services {
 /// a console).
 pub struct Core {
     services: Arc<Services>,
-    // Held open for as long as the service runs; real-time protection will
-    // use it.
-    _cache: SqliteCleanCache,
     pipe: PipeServer,
     updater: crate::updates::Updater,
 }
@@ -52,7 +55,7 @@ pub struct Core {
 impl Core {
     /// Prepares the data folder, opens the databases and starts listening on
     /// `pipe_name`. The error is a message for the log or the console.
-    pub fn start(data_dir: &Path, pipe_name: &str) -> Result<Self, String> {
+    pub fn start(data_dir: &Path, pipe_name: &str, trust_clients: bool) -> Result<Self, String> {
         let started = Instant::now();
 
         fs::create_dir_all(data_dir).map_err(|error| {
@@ -83,7 +86,8 @@ impl Core {
 
         // Loading them puts them in force for the scans to come, and reveals
         // rows that OxideGuard did not write (threat AM-15).
-        let exclusions = ManageExclusions::new(state.clone(), SharedExclusions::default())
+        let active_exclusions = SharedExclusions::default();
+        let exclusions = ManageExclusions::new(state.clone(), active_exclusions.clone())
             .map_err(|error| fail(format!("no se pudieron leer las exclusiones: {error}")))?;
         match exclusions.list() {
             Ok(listing) if listing.rejected > 0 => log.write(&format!(
@@ -103,19 +107,30 @@ impl Core {
 
         let signatures = crate::signatures::load(data_dir, &state, &log).map(Arc::new);
 
+        // A scan left unfinished by a service that stopped abruptly is
+        // recorded as failed: it cannot be resumed.
+        match og_domain::ScanJobStore::fail_unfinished(state.as_ref(), now()) {
+            Ok(0) => {}
+            Ok(count) => log.write(&format!("{count} interrupted scans marked as failed")),
+            Err(error) => log.write(&format!("could not check for interrupted scans: {error}")),
+        }
+
         let services = Arc::new(Services {
             data_dir: data_dir.to_owned(),
             log,
             state,
             vault,
             exclusions,
+            active_exclusions,
+            cache: Arc::new(cache.cache),
+            scan: Mutex::new(None),
             signatures: RwLock::new(signatures),
             update_lock: Mutex::new(()),
         });
 
         // If the name is taken, another process got there first, perhaps to
         // pose as the service: starting without the pipe would hide that.
-        let handler = Arc::new(crate::ipc::Handler::new(services.clone()));
+        let handler = Arc::new(crate::ipc::Handler::new(services.clone(), trust_clients));
         let pipe = PipeServer::start(pipe_name, handler).map_err(|error| {
             let message = format!(
                 "no se pudo crear el canal {pipe_name}: {error}. Si ya existe, otro proceso lo \
@@ -132,7 +147,6 @@ impl Core {
             .write(&format!("ready in {} ms", started.elapsed().as_millis()));
         Ok(Self {
             services,
-            _cache: cache.cache,
             pipe,
             updater,
         })
@@ -142,6 +156,8 @@ impl Core {
     pub fn stop(self) {
         self.updater.stop();
         self.pipe.stop();
+        // A scan in progress is stopped and recorded as such.
+        crate::scans::stop(&self.services);
         self.services.log.write("stopped");
     }
 }

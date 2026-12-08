@@ -10,8 +10,8 @@ use og_domain::{EventData, EventKind, SETTING_UPDATE_URL, SettingStore, Severity
 use og_infra_ipc::{ClientError, PipeClient, ServerCheck};
 use og_infra_update::SourceUrl;
 use og_proto::{
-    AddExclusion, CheckForUpdates, DeleteQuarantined, ErrorCode, GetStatus, RemoveExclusion,
-    UpdateOutcome, request, response,
+    AddExclusion, CheckForUpdates, ControlScan, DeleteQuarantined, ErrorCode, GetScanProgress,
+    GetStatus, RemoveExclusion, ScanProgress, StartScan, UpdateOutcome, request, response,
 };
 
 use crate::EXIT_ERROR;
@@ -61,6 +61,14 @@ pub fn run(pipe: &str, command: &ServiceCommand) -> ExitCode {
         ServiceCommand::DeleteQuarantined(id) => {
             request::Body::DeleteQuarantined(DeleteQuarantined { id: id.0 })
         }
+        ServiceCommand::StartScan { kind, paths } => request::Body::StartScan(StartScan {
+            kind: kind.as_str().to_owned(),
+            paths: paths.clone(),
+        }),
+        ServiceCommand::ControlScan(action) => request::Body::ControlScan(ControlScan {
+            action: action.clone(),
+        }),
+        ServiceCommand::ScanProgress => request::Body::GetScanProgress(GetScanProgress {}),
     };
 
     match client.call(body) {
@@ -149,6 +157,7 @@ fn print(body: &response::Body) {
             exclusion.id, exclusion.kind, exclusion.value
         ),
         response::Body::Done(_) => println!("Hecho"),
+        response::Body::Scan(scan) => print_scan(scan),
         other => println!("{other:?}"),
     }
 }
@@ -193,5 +202,28 @@ pub fn set_update_url(data_dir: &Path, url: Option<&str>) -> ExitCode {
             eprintln!("og-cli: {error}");
             ExitCode::from(EXIT_ERROR)
         }
+    }
+}
+
+fn print_scan(scan: &ScanProgress) {
+    let kind = match scan.kind.as_str() {
+        "quick" => "rapido",
+        "full" => "completo",
+        _ => "personalizado",
+    };
+    let status = match scan.status.as_str() {
+        "running" => "en curso",
+        "paused" => "en pausa",
+        "done" => "terminado",
+        "cancelled" => "cancelado",
+        _ => "interrumpido",
+    };
+    println!("Escaneo {} {kind}: {status}", scan.job_id);
+    println!(
+        "Analizados: {}  Omitidos: {}  Amenazas: {}  Tiempo: {} s",
+        scan.files_scanned, scan.files_skipped, scan.threats_found, scan.elapsed_seconds
+    );
+    if let Some(path) = &scan.current_path {
+        println!("Archivo actual: {path}");
     }
 }

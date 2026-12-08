@@ -13,11 +13,11 @@ og-infra-fs.workspace = true
 og-infra-ipc.workspace = true
 og-infra-sqlite.workspace = true
 og-infra-update.workspace = true
+og-infra-windows.workspace = true
 og-proto.workspace = true
 og-signatures.workspace = true
 
 [dev-dependencies]
-og-infra-windows.workspace = true
 sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
