@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime};
 
 use og_application::{ManageExclusions, SharedExclusions};
+use og_domain::Timestamp;
 use og_infra_fs::FsQuarantineVault;
+use og_infra_ipc::PipeServer;
 use og_infra_sqlite::{SqliteCleanCache, StateDb};
 use og_infra_update::LoadedSignatures;
 
@@ -18,24 +20,39 @@ pub fn default_data_dir() -> PathBuf {
     base.join("OxideGuard")
 }
 
+pub fn now() -> Timestamp {
+    Timestamp::from_system_time(SystemTime::now())
+}
+
+/// What the service holds while it runs, shared between its threads.
+pub struct Services {
+    pub data_dir: PathBuf,
+    pub log: Log,
+    pub state: Arc<StateDb>,
+    pub vault: Arc<FsQuarantineVault>,
+    pub exclusions: ManageExclusions,
+    /// `None` when no signatures are installed or they could not be loaded.
+    /// Replaced whole when a new version is installed.
+    pub signatures: RwLock<Option<Arc<LoadedSignatures>>>,
+    /// Held while a signature update runs, so two never overlap.
+    pub update_lock: Mutex<()>,
+}
+
 /// The running service, independent of how it was started (by Windows or in
 /// a console).
 pub struct Core {
-    log: Log,
-    // Held open for as long as the service runs. The requests that use them
-    // arrive with the pipe (HU-20) and real-time protection.
-    _state: Arc<StateDb>,
+    services: Arc<Services>,
+    // Held open for as long as the service runs; real-time protection will
+    // use it.
     _cache: SqliteCleanCache,
-    _vault: FsQuarantineVault,
-    _exclusions: ManageExclusions,
-    // `None` when no signatures are installed or they could not be loaded.
-    _signatures: Option<LoadedSignatures>,
+    pipe: PipeServer,
+    updater: crate::updates::Updater,
 }
 
 impl Core {
-    /// Prepares the data folder and opens the databases. The error is a
-    /// message for the log or the console.
-    pub fn start(data_dir: &Path) -> Result<Self, String> {
+    /// Prepares the data folder, opens the databases and starts listening on
+    /// `pipe_name`. The error is a message for the log or the console.
+    pub fn start(data_dir: &Path, pipe_name: &str) -> Result<Self, String> {
         let started = Instant::now();
 
         fs::create_dir_all(data_dir).map_err(|error| {
@@ -81,23 +98,50 @@ impl Core {
         // A key that cannot be read stops the start: replacing it would make
         // every quarantined file unrecoverable.
         let vault = FsQuarantineVault::open(&data_dir.join("quarantine"))
+            .map(Arc::new)
             .map_err(|error| fail(format!("no se pudo abrir la cuarentena: {error}")))?;
 
-        let signatures = crate::signatures::load(data_dir, &state, &log);
+        let signatures = crate::signatures::load(data_dir, &state, &log).map(Arc::new);
 
-        log.write(&format!("ready in {} ms", started.elapsed().as_millis()));
-        Ok(Self {
+        let services = Arc::new(Services {
+            data_dir: data_dir.to_owned(),
             log,
-            _state: state,
+            state,
+            vault,
+            exclusions,
+            signatures: RwLock::new(signatures),
+            update_lock: Mutex::new(()),
+        });
+
+        // If the name is taken, another process got there first, perhaps to
+        // pose as the service: starting without the pipe would hide that.
+        let handler = Arc::new(crate::ipc::Handler::new(services.clone()));
+        let pipe = PipeServer::start(pipe_name, handler).map_err(|error| {
+            let message = format!(
+                "no se pudo crear el canal {pipe_name}: {error}. Si ya existe, otro proceso lo \
+                 ocupa"
+            );
+            services.log.write(&message);
+            message
+        })?;
+
+        let updater = crate::updates::Updater::start(services.clone());
+
+        services
+            .log
+            .write(&format!("ready in {} ms", started.elapsed().as_millis()));
+        Ok(Self {
+            services,
             _cache: cache.cache,
-            _vault: vault,
-            _exclusions: exclusions,
-            _signatures: signatures,
+            pipe,
+            updater,
         })
     }
 
-    /// Records the stop and closes the databases.
+    /// Stops serving clients, records the stop and closes the databases.
     pub fn stop(self) {
-        self.log.write("stopped");
+        self.updater.stop();
+        self.pipe.stop();
+        self.services.log.write("stopped");
     }
 }

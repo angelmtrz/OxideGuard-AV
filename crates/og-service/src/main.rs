@@ -5,8 +5,10 @@
 //! development.
 
 mod core;
+mod ipc;
 mod log;
 mod signatures;
+mod updates;
 #[cfg(windows)]
 mod windows;
 
@@ -20,10 +22,12 @@ Uso:
   og-service                        Ejecutar como servicio de Windows (lo inicia el sistema)
   og-service install                Instalar e iniciar el servicio (requiere administrador)
   og-service uninstall              Detener y eliminar el servicio (requiere administrador)
-  og-service console [--data-dir <RUTA>]
+  og-service console [--data-dir <RUTA>] [--pipe <NOMBRE>]
                                     Ejecutar en esta consola hasta pulsar Intro
   og-service compile-signatures --data-dir <RUTA>
                                     Uso interno: recompilar las firmas en uso
+  og-service install-signatures --data-dir <RUTA> --package <ARCHIVO>
+                                    Uso interno: instalar un paquete descargado
   og-service --help                 Mostrar esta ayuda
   og-service --version              Mostrar la version";
 
@@ -46,8 +50,20 @@ fn main() -> ExitCode {
         }
         ["install"] => report(manage(Management::Install)),
         ["uninstall"] => report(manage(Management::Uninstall)),
-        ["console"] => report(console(core::default_data_dir())),
-        ["console", "--data-dir", dir] => report(console(PathBuf::from(dir))),
+        ["console", options @ ..] => match console_options(options) {
+            Some((data_dir, pipe)) => report(console(data_dir, &pipe)),
+            None => usage_error("opciones de console no reconocidas"),
+        },
+        [
+            signatures::INSTALL_COMMAND,
+            "--data-dir",
+            dir,
+            "--package",
+            package,
+        ] => report(signatures::install(
+            &PathBuf::from(dir),
+            &PathBuf::from(package),
+        )),
         [signatures::COMPILE_COMMAND, "--data-dir", dir] => {
             report(signatures::compile(&PathBuf::from(dir)))
         }
@@ -76,8 +92,29 @@ fn report(result: Result<(), String>) -> ExitCode {
 }
 
 /// Runs the service in the foreground, for development and tests.
-fn console(data_dir: PathBuf) -> Result<(), String> {
-    let core = core::Core::start(&data_dir)?;
+/// `--data-dir` and `--pipe`, in any order, each at most once.
+fn console_options(options: &[&str]) -> Option<(PathBuf, String)> {
+    let mut data_dir = None;
+    let mut pipe = None;
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let slot = match *option {
+            "--data-dir" => &mut data_dir,
+            "--pipe" => &mut pipe,
+            _ => return None,
+        };
+        if slot.replace(*rest.next()?).is_some() {
+            return None;
+        }
+    }
+    Some((
+        data_dir.map_or_else(core::default_data_dir, PathBuf::from),
+        pipe.unwrap_or(og_proto::PIPE_NAME).to_owned(),
+    ))
+}
+
+fn console(data_dir: PathBuf, pipe: &str) -> Result<(), String> {
+    let core = core::Core::start(&data_dir, pipe)?;
 
     // Written without `println!`, which panics if the console has gone away:
     // losing the console must not bring the service down.

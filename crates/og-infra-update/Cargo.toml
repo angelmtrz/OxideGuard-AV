@@ -9,9 +9,11 @@ publish.workspace = true
 [dependencies]
 og-domain.workspace = true
 og-infra-fs.workspace = true
+og-infra-windows.workspace = true
 og-infra-yara.workspace = true
 og-signatures.workspace = true
 getrandom.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

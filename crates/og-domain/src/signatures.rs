@@ -16,6 +16,23 @@ pub struct SignatureVersion {
     pub installed_at: Timestamp,
 }
 
+impl SignatureVersion {
+    /// Signatures published longer ago than this are out of date: the
+    /// dashboard warns about them (RF-09, HU-15).
+    pub const MAX_AGE_DAYS: u64 = 7;
+
+    /// Whole days since publication. A publication date in the future, as a
+    /// wrong clock could give, counts as zero.
+    pub fn age_days(&self, now: Timestamp) -> u64 {
+        let seconds = now.unix_seconds() - self.published_at.unix_seconds();
+        u64::try_from(seconds / 86_400).unwrap_or(0)
+    }
+
+    pub fn is_stale(&self, now: Timestamp) -> bool {
+        self.age_days(now) > Self::MAX_AGE_DAYS
+    }
+}
+
 /// Port for the record of installed signature versions.
 pub trait SignatureVersionStore: Send + Sync {
     /// The version in use, if any was ever installed.
@@ -81,4 +98,41 @@ pub trait SignatureInstaller: Send + Sync {
     /// Removes the files of every version not listed. Failures only leave
     /// disk space in use, so they are not reported.
     fn remove_others(&self, keep: &[u64]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(text: &str) -> SignatureVersion {
+        SignatureVersion {
+            version: 1,
+            package_sha256: Sha256::from_bytes([0; 32]),
+            rules_count: 1,
+            published_at: Timestamp::parse(text).unwrap(),
+            installed_at: Timestamp::parse(text).unwrap(),
+        }
+    }
+
+    fn at(text: &str) -> Timestamp {
+        Timestamp::parse(text).unwrap()
+    }
+
+    #[test]
+    fn signatures_are_stale_after_seven_whole_days() {
+        let version = published("2026-12-01T10:00:00Z");
+
+        assert_eq!(version.age_days(at("2026-12-01T23:00:00Z")), 0);
+        assert_eq!(version.age_days(at("2026-12-08T10:00:00Z")), 7);
+        assert!(!version.is_stale(at("2026-12-09T09:59:59Z")));
+        assert!(version.is_stale(at("2026-12-09T10:00:00Z")));
+    }
+
+    #[test]
+    fn a_date_in_the_future_counts_as_new() {
+        let version = published("2026-12-10T00:00:00Z");
+
+        assert_eq!(version.age_days(at("2026-12-01T00:00:00Z")), 0);
+        assert!(!version.is_stale(at("2026-12-01T00:00:00Z")));
+    }
 }

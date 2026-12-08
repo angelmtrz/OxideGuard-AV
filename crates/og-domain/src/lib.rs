@@ -11,6 +11,7 @@ mod file;
 mod hash;
 mod quarantine;
 mod scan;
+mod settings;
 mod signatures;
 mod time;
 
@@ -29,6 +30,7 @@ pub use quarantine::{
     QuarantineStore, QuarantineVault, RestoredFile, VaultError, is_system_path,
 };
 pub use scan::{Detection, ScanEngine, ScanError, Verdict};
+pub use settings::{SETTING_UPDATE_URL, SettingStore};
 pub use signatures::{
     InstallError, InstalledFiles, PackageInfo, SignatureInstaller, SignatureVersion,
     SignatureVersionStore,

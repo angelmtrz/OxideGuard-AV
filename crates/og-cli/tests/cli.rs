@@ -975,3 +975,230 @@ mod installed_signatures {
         );
     }
 }
+
+/// HU-18: `og-cli service`, the helper the interface runs elevated. The
+/// service is played by a server in this test process.
+#[cfg(windows)]
+mod service {
+    use super::*;
+    use og_infra_ipc::{ClientIdentity, PipeServer, RequestHandler};
+    use og_proto::{
+        ErrorCode, Exclusion, Failure, Request, Response, SignatureStatus, Status, request,
+        response,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// Answers like the service would, and keeps the requests it got.
+    struct FakeService {
+        authorized: bool,
+        requests: Mutex<Vec<request::Body>>,
+    }
+
+    impl RequestHandler for FakeService {
+        fn handle(&self, request: Request, _client: &ClientIdentity) -> Response {
+            let body = request.body.unwrap();
+            self.requests.lock().unwrap().push(body.clone());
+            let answer = match body {
+                request::Body::GetStatus(_) => response::Body::Status(Status {
+                    service_version: "9.9.9".to_owned(),
+                    signatures: Some(SignatureStatus {
+                        version: 2_026_112_301,
+                        published_at: "2026-11-23T00:00:00Z".to_owned(),
+                        rules_count: 5078,
+                        age_days: 15,
+                        stale: true,
+                    }),
+                    quarantined_items: 2,
+                    ..Status::default()
+                }),
+                request::Body::AddExclusion(add) if self.authorized => {
+                    response::Body::Exclusion(Exclusion {
+                        id: 4,
+                        kind: add.kind,
+                        value: add.value,
+                        ..Exclusion::default()
+                    })
+                }
+                _ => response::Body::Error(Failure {
+                    code: ErrorCode::NotAuthorized as i32,
+                    message: "this operation needs an elevated administrator".to_owned(),
+                }),
+            };
+            Response {
+                id: request.id,
+                body: Some(answer),
+            }
+        }
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    fn start(authorized: bool) -> (String, Arc<FakeService>, PipeServer) {
+        let pipe = format!(
+            r"\\.\pipe\og-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        );
+        let service = Arc::new(FakeService {
+            authorized,
+            requests: Mutex::new(Vec::new()),
+        });
+        let server = PipeServer::start(&pipe, service.clone()).unwrap();
+        (pipe, service, server)
+    }
+
+    /// Runs `og-cli service`, trusting the test server (debug builds only).
+    fn service_cli(pipe: &str, args: &[&str]) -> Run {
+        run(Command::new(env!("CARGO_BIN_EXE_og-cli"))
+            .arg("service")
+            .args(args)
+            .args(["--pipe", pipe])
+            .env("OG_CLI_TRUST_ANY_SERVER", "1"))
+    }
+
+    #[test]
+    fn status_is_shown() {
+        let (pipe, _service, server) = start(true);
+
+        let run = service_cli(&pipe, &["status"]);
+
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(run.stdout.contains("Servicio: version 9.9.9"));
+        assert!(
+            run.stdout
+                .contains("Firmas: version 2026112301 (5078 reglas), publicadas 2026-11-23T00:00:00Z, hace 15 dias (ANTIGUAS)"),
+            "{}",
+            run.stdout
+        );
+        assert!(run.stdout.contains("En cuarentena: 2"));
+        server.stop();
+    }
+
+    #[test]
+    fn an_exclusion_is_sent_to_the_service() {
+        let (pipe, service, server) = start(true);
+
+        let run = service_cli(
+            &pipe,
+            &[
+                "exclusions",
+                "add",
+                "path",
+                r"C:\Proyectos\build",
+                "--note",
+                "obj",
+            ],
+        );
+
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(
+            run.stdout
+                .contains(r"Exclusion 4 anadida: path C:\Proyectos\build")
+        );
+        let requests = service.requests.lock().unwrap();
+        let request::Body::AddExclusion(sent) = &requests[0] else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(sent.kind, "path");
+        assert_eq!(sent.value, r"C:\Proyectos\build");
+        assert_eq!(sent.note.as_deref(), Some("obj"));
+        drop(requests);
+        server.stop();
+    }
+
+    /// The interface tells a refusal for lack of elevation by its exit
+    /// code, so it can ask for elevation.
+    #[test]
+    fn a_refusal_for_lack_of_elevation_exits_with_3() {
+        let (pipe, _service, server) = start(false);
+
+        let run = service_cli(&pipe, &["quarantine", "delete", "1"]);
+
+        assert_eq!(run.code, 3);
+        assert!(
+            run.stderr.contains("consola de administrador"),
+            "{}",
+            run.stderr
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn without_the_service_it_exits_with_2() {
+        let run = service_cli(r"\\.\pipe\og-cli-test-nobody-here", &["status"]);
+
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains("no esta en marcha"), "{}", run.stderr);
+    }
+
+    /// Without the test escape hatch, the command line only talks to the
+    /// og-service.exe next to it, and this test process is not that.
+    #[test]
+    fn a_pipe_served_by_another_program_is_not_trusted() {
+        let (pipe, service, server) = start(true);
+
+        let run = cli(&["service", "status", "--pipe", &pipe]);
+
+        assert_eq!(run.code, 2);
+        assert!(
+            run.stderr.contains("no es og-service.exe"),
+            "{}",
+            run.stderr
+        );
+        assert!(service.requests.lock().unwrap().is_empty());
+        server.stop();
+    }
+}
+
+/// HU-15: the update address is set in the data folder and audited.
+mod settings {
+    use super::*;
+
+    #[test]
+    fn the_update_address_is_set_audited_and_cleared() {
+        let dir = TestDir::new();
+        let data = dir.path().join("data");
+        let data = data.to_str().unwrap();
+
+        let set = cli(&[
+            "settings",
+            "update-url",
+            "https://updates.example.com/oxideguard/latest",
+            "--data-dir",
+            data,
+        ]);
+        let cleared = cli(&["settings", "update-url", "--clear", "--data-dir", data]);
+        let events = cli(&["events", "--kind", "config", "--data-dir", data]);
+
+        assert_eq!(set.code, 0, "{}", set.stderr);
+        assert!(
+            set.stdout
+                .contains("https://updates.example.com/oxideguard/latest")
+        );
+        assert_eq!(cleared.code, 0, "{}", cleared.stderr);
+        assert_eq!(
+            events.stdout.matches("setting_changed").count(),
+            2,
+            "{}",
+            events.stdout
+        );
+        assert!(events.stdout.contains("update_url: (none)"));
+    }
+
+    #[test]
+    fn an_insecure_address_is_refused() {
+        let dir = TestDir::new();
+        let data = dir.path().join("data");
+
+        let run = cli(&[
+            "settings",
+            "update-url",
+            "http://updates.example.com/latest",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ]);
+
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains("https://"), "{}", run.stderr);
+    }
+}

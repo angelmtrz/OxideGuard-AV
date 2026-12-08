@@ -31,6 +31,10 @@ use og_infra_fs::{KeyFile, MemoryHashBlocklist, SealError, SealingKey};
 use og_infra_yara::{ENGINE_ID, YaraEngine};
 use og_signatures::{PartKind, TrustedKey, VerifiedPackage, verify_package};
 
+mod remote;
+
+pub use remote::{FetchError, SourceUrl, UpdateIndex, download_package, fetch_index};
+
 const PACKAGE_FILE: &str = "package.ogsig";
 const RULES_FILE: &str = "rules.sealed";
 const HASHES_FILE: &str = "hashes.sealed";

@@ -1,0 +1,13 @@
+[package]
+name = "og-proto"
+description = "OxideGuard AV messages between the service and its clients (ADR-002)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+
+[lints]
+workspace = true

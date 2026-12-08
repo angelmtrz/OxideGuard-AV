@@ -7,7 +7,9 @@ members = [
     "crates/og-infra-fs",
     "crates/og-infra-sqlite",
     "crates/og-infra-windows",
+    "crates/og-infra-ipc",
     "crates/og-infra-update",
+    "crates/og-proto",
     "crates/og-signatures",
     "crates/og-cli",
     "crates/og-service",
@@ -23,11 +25,13 @@ publish = false
 [workspace.dependencies]
 og-domain = { path = "crates/og-domain" }
 og-application = { path = "crates/og-application" }
+og-infra-ipc = { path = "crates/og-infra-ipc" }
 og-infra-fs = { path = "crates/og-infra-fs" }
 og-infra-sqlite = { path = "crates/og-infra-sqlite" }
 og-infra-update = { path = "crates/og-infra-update" }
 og-infra-windows = { path = "crates/og-infra-windows" }
 og-infra-yara = { path = "crates/og-infra-yara" }
+og-proto = { path = "crates/og-proto" }
 og-signatures = { path = "crates/og-signatures" }
 # `bundled` compiles SQLite into the binary, so the product does not depend
 # on whatever SQLite version the machine has.
@@ -41,6 +45,10 @@ getrandom = "0.4"
 # the precomputed tables only speed up signing, which happens offline.
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 windows-service = "0.8"
+# Named Pipe between the service and the interface (ADR-002). Each crate
+# enables only the features it needs.
+tokio = { version = "1.54", default-features = false }
+prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 windows-sys = "0.61"
 # Same version yara-x already brings in, to avoid a second copy.
 sha2 = "0.11"

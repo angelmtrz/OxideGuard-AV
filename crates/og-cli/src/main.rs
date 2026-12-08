@@ -7,6 +7,7 @@ mod args;
 mod check_rules;
 mod data;
 mod manage;
+mod remote;
 mod scan;
 
 use std::process::ExitCode;
@@ -33,6 +34,10 @@ fn main() -> ExitCode {
         Ok(Command::Quarantine(data_dir, command)) => manage::quarantine(&data_dir, &command),
         Ok(Command::Update { data_dir, package }) => manage::update(&data_dir, &package),
         Ok(Command::Signatures(data_dir)) => manage::signatures(&data_dir),
+        Ok(Command::Service { pipe, command }) => remote::run(&pipe, &command),
+        Ok(Command::SetUpdateUrl { data_dir, url }) => {
+            remote::set_update_url(&data_dir, url.as_deref())
+        }
         Err(message) => {
             eprintln!("og-cli: {message}\n\n{}", args::USAGE);
             ExitCode::from(EXIT_ERROR)

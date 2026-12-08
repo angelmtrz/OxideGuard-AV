@@ -19,6 +19,11 @@ Uso:
   og-cli quarantine restore <ID> --data-dir <CARPETA> [--to <RUTA>] [--exclude-hash]
   og-cli update --package <ARCHIVO> --data-dir <CARPETA>
   og-cli signatures --data-dir <CARPETA>
+  og-cli settings update-url (<URL> | --clear) --data-dir <CARPETA>
+  og-cli service status | update [--pipe <NOMBRE>]
+  og-cli service exclusions add <TIPO> <VALOR> [--note <TEXTO>]
+  og-cli service exclusions remove <ID>
+  og-cli service quarantine delete <ID>
 
 scan: analiza un archivo, o todos los archivos de una carpeta y sus
 subcarpetas. No sigue enlaces simbolicos ni uniones.
@@ -71,6 +76,14 @@ superior a la instalada; si algo falla, sigue en uso la anterior.
 
 signatures: muestra la version de firmas en uso.
 
+settings update-url: direccion del indice de actualizaciones de firmas. Solo
+se admite https://. Sin ella, el servicio no busca firmas nuevas.
+
+service: envia la peticion al servicio en marcha por su canal, despues de
+comprobar que el canal lo sirve og-service.exe de esta misma carpeta. Las
+operaciones que cambian la proteccion (exclusiones, eliminar de cuarentena)
+requieren una consola de administrador; la interfaz lo ejecuta elevado.
+
 Opciones generales:
   --help               Mostrar esta ayuda
   --version            Mostrar la version
@@ -78,7 +91,8 @@ Opciones generales:
 Codigos de salida:
   0  scan: sin amenazas en los archivos analizados; otros comandos: correcto
   1  scan: se encontraron amenazas
-  2  La operacion no pudo ejecutarse";
+  2  La operacion no pudo ejecutarse
+  3  service: la operacion requiere una consola de administrador";
 
 const DEFAULT_MAX_SIZE_MB: u64 = 100;
 const DEFAULT_EVENT_LIMIT: u32 = 50;
@@ -92,8 +106,37 @@ pub enum Command {
     Exclusions(PathBuf, ExclusionCommand),
     Events(EventsOptions),
     Quarantine(PathBuf, QuarantineCommand),
-    Update { data_dir: PathBuf, package: PathBuf },
+    Update {
+        data_dir: PathBuf,
+        package: PathBuf,
+    },
     Signatures(PathBuf),
+    Service {
+        /// Pipe name; the service's own unless a test gives another.
+        pipe: String,
+        command: ServiceCommand,
+    },
+    SetUpdateUrl {
+        data_dir: PathBuf,
+        /// `None` clears it.
+        url: Option<String>,
+    },
+}
+
+/// Requests sent to the running service through its pipe. The interface
+/// runs these elevated, through UAC, for the operations that need it
+/// (HU-18).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServiceCommand {
+    Status,
+    CheckForUpdates,
+    AddExclusion {
+        kind: ExclusionKind,
+        value: String,
+        note: Option<String>,
+    },
+    RemoveExclusion(ExclusionId),
+    DeleteQuarantined(QuarantineId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,7 +205,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         Some("--version" | "-V") => return Ok(Command::Version),
         Some(
             name @ ("scan" | "check-rules" | "exclusions" | "events" | "quarantine" | "update"
-            | "signatures"),
+            | "signatures" | "service" | "settings"),
         ) => name,
         _ => return Err(format!("comando desconocido: {}", command.display())),
     };
@@ -177,6 +220,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         "events" => parse_events(parsed),
         "update" => parse_update(parsed),
         "signatures" => parse_signatures(parsed),
+        "service" => parse_service(parsed),
+        "settings" => parse_settings(parsed),
         _ => parse_quarantine(parsed),
     }
 }
@@ -222,6 +267,8 @@ impl Parsed {
                 &[],
             ),
             "quarantine" => (&["--data-dir", "--to"], &["--exclude-hash"]),
+            "service" => (&["--pipe", "--note"], &[]),
+            "settings" => (&["--data-dir"], &["--clear"]),
             "update" => (&["--data-dir", "--package"], &[]),
             _ => (&["--data-dir"], &[]),
         };
@@ -430,6 +477,59 @@ fn parse_update(parsed: Parsed) -> Result<Command, String> {
         package: parsed
             .path("--package")
             .ok_or("falta --package con el paquete de firmas")?,
+    })
+}
+
+fn parse_service(parsed: Parsed) -> Result<Command, String> {
+    let positional: Vec<&str> = parsed.positional.iter().map(String::as_str).collect();
+    let command = match positional.as_slice() {
+        ["status"] => ServiceCommand::Status,
+        ["update"] => ServiceCommand::CheckForUpdates,
+        ["exclusions", "add", kind, value] => ServiceCommand::AddExclusion {
+            kind: ExclusionKind::parse(kind)
+                .ok_or_else(|| format!("tipo de exclusion desconocido: {kind}"))?,
+            value: (*value).to_owned(),
+            note: parsed.text("--note"),
+        },
+        ["exclusions", "remove", id] => ServiceCommand::RemoveExclusion(ExclusionId(parse_id(id)?)),
+        ["quarantine", "delete", id] => {
+            ServiceCommand::DeleteQuarantined(QuarantineId(parse_id(id)?))
+        }
+        _ => {
+            return Err(
+                "uso: service status | update | exclusions add <TIPO> <VALOR> | \
+                        exclusions remove <ID> | quarantine delete <ID>"
+                    .to_owned(),
+            );
+        }
+    };
+    if parsed.values.contains_key("--note")
+        && !matches!(command, ServiceCommand::AddExclusion { .. })
+    {
+        return Err("--note solo se admite con exclusions add".to_owned());
+    }
+    Ok(Command::Service {
+        pipe: parsed
+            .text("--pipe")
+            .unwrap_or_else(|| og_proto::PIPE_NAME.to_owned()),
+        command,
+    })
+}
+
+fn parse_settings(parsed: Parsed) -> Result<Command, String> {
+    let positional: Vec<&str> = parsed.positional.iter().map(String::as_str).collect();
+    let url = match (positional.as_slice(), parsed.flag("--clear")) {
+        (["update-url", url], false) => Some((*url).to_owned()),
+        (["update-url"], true) => None,
+        _ => {
+            return Err(
+                "uso: settings update-url (<URL> | --clear) --data-dir <CARPETA>".to_owned(),
+            );
+        }
+    };
+    Ok(Command::SetUpdateUrl {
+        data_dir: parsed.data_dir()?,
+        url,
     })
 }
 

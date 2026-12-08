@@ -1,0 +1,15 @@
+[package]
+name = "og-infra-ipc"
+description = "OxideGuard AV Named Pipe server and client between the service and its clients."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+og-infra-windows.workspace = true
+og-proto.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

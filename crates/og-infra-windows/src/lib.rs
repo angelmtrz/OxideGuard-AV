@@ -10,9 +10,62 @@ use std::io;
 #[cfg(windows)]
 mod delete;
 #[cfg(windows)]
+mod http;
+#[cfg(windows)]
 mod ntfs;
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
 mod token;
+
+/// A GET request, already split into its parts.
+#[derive(Debug, Clone)]
+pub struct HttpRequest<'a> {
+    /// HTTPS when true. The certificate is checked against the system's
+    /// trusted roots, and a redirect from HTTPS to HTTP is refused.
+    pub secure: bool,
+    pub host: &'a str,
+    pub port: u16,
+    /// Path and query, starting with `/`.
+    pub path: &'a str,
+    /// The response body may not be longer than this.
+    pub max_bytes: usize,
+    pub timeout: std::time::Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Downloads with the system's HTTP client (WinHTTP), which uses the
+/// system's proxy settings and trusted certificates.
+#[cfg(windows)]
+pub fn http_get(request: &HttpRequest<'_>) -> io::Result<HttpResponse> {
+    http::get(request)
+}
+
+/// Always fails outside Windows.
+#[cfg(not(windows))]
+pub fn http_get(_request: &HttpRequest<'_>) -> io::Result<HttpResponse> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Who is at the other end of a pipe instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    /// Security identifier of the client's user, such as `S-1-5-21-...`.
+    pub sid: String,
+    /// The client runs with an elevated token of a member of the
+    /// Administrators group: what operations that change the protection
+    /// require (HU-18).
+    pub elevated_admin: bool,
+    pub process_id: u32,
+}
+
+#[cfg(windows)]
+pub use pipe::{PipeSecurity, client_identity, create_pipe, server_image};
 
 /// How NTFS identifies a file and the last change made to it.
 #[derive(Debug, Clone, PartialEq, Eq)]

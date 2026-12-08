@@ -14,6 +14,7 @@ mod connection;
 mod events;
 mod exclusions;
 mod quarantine;
+mod settings;
 mod signature_versions;
 mod state;
 

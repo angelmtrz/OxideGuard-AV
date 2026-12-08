@@ -5,6 +5,7 @@
 //! When the compiled rules must be rebuilt, the service starts a copy of
 //! itself that compiles them and exits.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -75,7 +76,12 @@ pub fn load(data_dir: &Path, state: &StateDb, log: &Log) -> Option<LoadedSignatu
         }
     }
 
-    if let Err(error) = run_helper(data_dir) {
+    let helper = [
+        OsStr::new(COMPILE_COMMAND),
+        OsStr::new("--data-dir"),
+        data_dir.as_os_str(),
+    ];
+    if let Err(error) = run_helper(&helper) {
         log.write(&format!("the rules could not be rebuilt: {error}"));
         return None;
     }
@@ -101,13 +107,11 @@ fn loaded_message(log: &Log, version: &SignatureVersion, started: Instant) {
     ));
 }
 
-/// Runs this same program as the compiling helper and waits for it.
-fn run_helper(data_dir: &Path) -> Result<(), String> {
+/// Runs this same program with `args`, as a helper, and waits for it.
+pub fn run_helper(args: &[&OsStr]) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut child = Command::new(program)
-        .arg(COMPILE_COMMAND)
-        .arg("--data-dir")
-        .arg(data_dir)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -145,6 +149,25 @@ pub fn compile(data_dir: &Path) -> Result<(), String> {
         .ok_or("no signatures installed")?;
     folder(data_dir)?
         .compile(&version)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Command line argument of the helper that installs a downloaded package.
+pub const INSTALL_COMMAND: &str = "install-signatures";
+
+/// The helper that installs a package (HU-15): verifying, compiling and
+/// switching the version in use happen in this short-lived process, so the
+/// memory peak of compiling never stays in the service.
+pub fn install(data_dir: &Path, package: &Path) -> Result<(), String> {
+    use og_application::UpdateSignatures;
+    use std::sync::Arc;
+
+    let bytes =
+        std::fs::read(package).map_err(|error| format!("{}: {error}", package.display()))?;
+    let state = Arc::new(StateDb::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?);
+    UpdateSignatures::new(Arc::new(folder(data_dir)?), state.clone(), state)
+        .execute(&bytes, crate::core::now())
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
