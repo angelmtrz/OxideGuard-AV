@@ -162,6 +162,55 @@ fn a_single_file_can_be_scanned() {
     assert!(run.stdout.contains("Analizados: 1  Amenazas: 1"));
 }
 
+/// HU-57: each threat line ends with the author and the link of the rule.
+#[test]
+fn a_threat_shows_the_author_and_link_of_its_rule() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.rules,
+        format!(
+            r#"rule Attributed {{
+                meta:
+                    author = "Ana Analyst"
+                    source_url = "https://example.com/rules/a.yar"
+                strings:
+                    $m = "{MARKER}"
+                condition:
+                    $m
+            }}"#
+        ),
+    )
+    .unwrap();
+    let threat = fixture.target.write("evil.bin", MARKER.as_bytes());
+
+    let run = fixture.scan(&[]);
+
+    let line = format!(
+        "AMENAZA\tAttributed\t{}\t{}\tAna Analyst\thttps://example.com/rules/a.yar",
+        sha256_hex(MARKER.as_bytes()),
+        threat.display()
+    );
+    assert!(run.stdout.contains(&line), "{}", run.stdout);
+}
+
+/// SHA-256 of `data` in hexadecimal, computed with the system's certutil so
+/// the test does not depend on the code under test.
+fn sha256_hex(data: &[u8]) -> String {
+    let dir = TestDir::new();
+    let path = dir.write("data.bin", data);
+    let output = Command::new("certutil")
+        .args(["-hashfile", path.to_str().unwrap(), "SHA256"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim()
+        .replace(' ', "")
+        .to_lowercase()
+}
+
 #[test]
 fn a_known_hash_is_reported_with_its_name() {
     let fixture = Fixture::new();
@@ -670,7 +719,8 @@ mod data_folder {
             "{}",
             events.stdout
         );
-        assert!(lines[1].ends_with("extension: log"));
+        // Followed by the empty author and link columns of a non-detection.
+        assert!(lines[1].ends_with("\textension: log\t\t"), "{}", lines[1]);
     }
 
     #[test]

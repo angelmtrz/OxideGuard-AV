@@ -41,6 +41,52 @@ impl fmt::Display for RuleCompileError {
 
 impl Error for RuleCompileError {}
 
+/// Who wrote a rule and where it comes from, as its metadata says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAttribution {
+    pub rule: String,
+    pub author: Option<String>,
+    /// Link to the rule's source.
+    pub reference: Option<String>,
+    pub license: Option<String>,
+}
+
+/// Reads the attribution of a rule from its metadata.
+///
+/// The link is `source_url`, which community collections such as YARA Forge
+/// use for the rule's original file; failing that, `reference`, which
+/// usually points to an analysis of the threat.
+fn attribution(rule: &yara_x::Rule<'_, '_>) -> RuleAttribution {
+    let mut author = None;
+    let mut source = None;
+    let mut reference = None;
+    let mut license = None;
+    for (name, value) in rule.metadata() {
+        let yara_x::MetaValue::String(text) = value else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let slot = match name {
+            "author" => &mut author,
+            "source_url" => &mut source,
+            "reference" => &mut reference,
+            "license" => &mut license,
+            _ => continue,
+        };
+        // The first value wins: a rule may repeat a field.
+        slot.get_or_insert_with(|| text.to_owned());
+    }
+    RuleAttribution {
+        rule: rule.identifier().to_owned(),
+        author,
+        reference: source.or(reference),
+        license,
+    }
+}
+
 /// A compiled YARA rule set ready to scan data.
 pub struct YaraEngine {
     rules: yara_x::Rules,
@@ -77,6 +123,12 @@ impl YaraEngine {
     /// Number of rules in the compiled set.
     pub fn rule_count(&self) -> usize {
         self.rules.iter().count()
+    }
+
+    /// Author, source and licence of every rule, for the attributions file
+    /// of a signature package (HU-57).
+    pub fn attributions(&self) -> Vec<RuleAttribution> {
+        self.rules.iter().map(|rule| attribution(&rule)).collect()
     }
 
     /// The compiled rules in the engine's own binary form, so they can be
@@ -121,9 +173,14 @@ impl ScanEngine for YaraEngine {
 
         Ok(results
             .matching_rules()
-            .map(|rule| Detection {
-                rule: rule.identifier().to_owned(),
-                namespace: rule.namespace().to_owned(),
+            .map(|rule| {
+                let attribution = attribution(&rule);
+                Detection {
+                    rule: rule.identifier().to_owned(),
+                    namespace: rule.namespace().to_owned(),
+                    author: attribution.author,
+                    reference: attribution.reference,
+                }
             })
             .collect())
     }

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use og_domain::{
-    EventData, EventKind, NewQuarantineItem, QuarantineId, QuarantineItem, QuarantineStatus,
-    QuarantineStore, QuarantineVault, Severity, Sha256, StoreError, Timestamp, VaultError,
-    is_system_path,
+    Detection, EventData, EventKind, NewQuarantineItem, QuarantineId, QuarantineItem,
+    QuarantineStatus, QuarantineStore, QuarantineVault, Severity, Sha256, StoreError, Timestamp,
+    VaultError, is_system_path,
 };
 
 /// Builds the event for a threat found in a file. `action` says what was
@@ -14,14 +14,16 @@ use og_domain::{
 pub fn detection_event(
     path: &Path,
     sha256: &Sha256,
-    threat_name: &str,
+    detection: &Detection,
     action: &str,
     at: Timestamp,
 ) -> EventData {
     EventData {
         file_path: Some(path.display().to_string()),
         sha256: Some(*sha256),
-        threat_name: Some(threat_name.to_owned()),
+        threat_name: Some(detection.rule.clone()),
+        rule_author: detection.author.clone(),
+        rule_reference: detection.reference.clone(),
         action: Some(action.to_owned()),
         ..EventData::new(at, EventKind::Detection, Severity::High)
     }
@@ -33,7 +35,8 @@ pub struct QuarantineRequest<'a> {
     pub path: &'a Path,
     /// Hash of the content that was detected.
     pub sha256: &'a Sha256,
-    pub threat_name: &'a str,
+    /// What detected it; its rule name is the threat name.
+    pub detection: &'a Detection,
     /// Allows quarantining a file inside the Windows folder. Only after the
     /// user has confirmed it (threat AM-12).
     pub allow_system_path: bool,
@@ -94,13 +97,13 @@ impl QuarantineFile {
             vault_name: isolated.vault_name().to_owned(),
             sha256: *request.sha256,
             file_size: isolated.size(),
-            threat_name: request.threat_name.to_owned(),
+            threat_name: request.detection.rule.clone(),
             quarantined_at: request.at,
         };
         let event = detection_event(
             request.path,
             request.sha256,
-            request.threat_name,
+            request.detection,
             "quarantined",
             request.at,
         );
@@ -565,11 +568,21 @@ mod tests {
         Sha256::from_hex(ABC).unwrap()
     }
 
+    /// What the tests quarantine for: a rule with its attribution.
+    fn detection() -> &'static Detection {
+        static DETECTION: std::sync::LazyLock<Detection> = std::sync::LazyLock::new(|| Detection {
+            author: Some("Ana Analyst".to_owned()),
+            reference: Some("https://example.com/rules/test.yar".to_owned()),
+            ..Detection::new("Test.Threat", "default")
+        });
+        &DETECTION
+    }
+
     fn request<'a>(path: &'a Path, sha256: &'a Sha256) -> QuarantineRequest<'a> {
         QuarantineRequest {
             path,
             sha256,
-            threat_name: "Test.Threat",
+            detection: detection(),
             allow_system_path: false,
             at: now(),
         }
@@ -603,6 +616,12 @@ mod tests {
         assert_eq!(events[0].severity, Severity::High);
         assert_eq!(events[0].action.as_deref(), Some("quarantined"));
         assert_eq!(events[0].threat_name.as_deref(), Some("Test.Threat"));
+        // HU-57: the rule's author and link travel with the detection.
+        assert_eq!(events[0].rule_author.as_deref(), Some("Ana Analyst"));
+        assert_eq!(
+            events[0].rule_reference.as_deref(),
+            Some("https://example.com/rules/test.yar")
+        );
     }
 
     #[test]

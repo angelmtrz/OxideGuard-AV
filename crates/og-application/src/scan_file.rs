@@ -336,10 +336,7 @@ mod tests {
     }
 
     fn rule_detection() -> Detection {
-        Detection {
-            rule: "Test_Rule".to_owned(),
-            namespace: "default".to_owned(),
-        }
+        Detection::new("Test_Rule", "default")
     }
 
     fn identity() -> FileIdentity {

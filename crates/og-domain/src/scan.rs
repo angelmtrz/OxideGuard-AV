@@ -8,18 +8,30 @@ pub struct Detection {
     pub rule: String,
     /// Group the rule belongs to (for YARA, its namespace).
     pub namespace: String,
+    /// Who wrote the rule, from its metadata. Rule licences such as DRL 1.1
+    /// require showing it with every detection (HU-57).
+    pub author: Option<String>,
+    /// Link to the rule's source, from its metadata.
+    pub reference: Option<String>,
 }
 
 impl Detection {
     /// Namespace of detections that come from the list of known hashes.
     pub const KNOWN_HASH_NAMESPACE: &'static str = "known-hash";
 
+    /// A detection without author or reference.
+    pub fn new(rule: impl Into<String>, namespace: impl Into<String>) -> Self {
+        Self {
+            rule: rule.into(),
+            namespace: namespace.into(),
+            author: None,
+            reference: None,
+        }
+    }
+
     /// A detection by exact hash rather than by rule.
     pub fn known_hash(threat_name: String) -> Self {
-        Self {
-            rule: threat_name,
-            namespace: Self::KNOWN_HASH_NAMESPACE.to_owned(),
-        }
+        Self::new(threat_name, Self::KNOWN_HASH_NAMESPACE)
     }
 }
 
@@ -48,12 +60,17 @@ impl Verdict {
         matches!(self, Verdict::Malicious { .. })
     }
 
-    /// Name to show for the threat: the first matching rule.
-    pub fn threat_name(&self) -> Option<&str> {
+    /// The detection to show for the threat: the first matching rule.
+    pub fn primary(&self) -> Option<&Detection> {
         match self {
             Verdict::Clean => None,
-            Verdict::Malicious { detections } => detections.first().map(|d| d.rule.as_str()),
+            Verdict::Malicious { detections } => detections.first(),
         }
+    }
+
+    /// Name to show for the threat: the first matching rule.
+    pub fn threat_name(&self) -> Option<&str> {
+        self.primary().map(|detection| detection.rule.as_str())
     }
 }
 
@@ -92,10 +109,7 @@ mod tests {
     use super::*;
 
     fn detection(rule: &str) -> Detection {
-        Detection {
-            rule: rule.to_owned(),
-            namespace: "default".to_owned(),
-        }
+        Detection::new(rule, "default")
     }
 
     #[test]

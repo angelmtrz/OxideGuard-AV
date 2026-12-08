@@ -106,6 +106,10 @@ pub struct EventData {
     pub action: Option<String>,
     /// Free text for a person to read.
     pub details: Option<String>,
+    /// Author of the rule that detected the threat (HU-57).
+    pub rule_author: Option<String>,
+    /// Link to the source of that rule.
+    pub rule_reference: Option<String>,
 }
 
 impl EventData {
@@ -123,6 +127,8 @@ impl EventData {
             actor: None,
             action: None,
             details: None,
+            rule_author: None,
+            rule_reference: None,
         }
     }
 }

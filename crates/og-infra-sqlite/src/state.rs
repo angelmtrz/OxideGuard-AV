@@ -100,6 +100,9 @@ const MIGRATIONS: &[&str] = &[
     ",
     // Version 2: event details are free text, not JSON.
     "ALTER TABLE event_log RENAME COLUMN details_json TO details;",
+    // Version 3: author and link of the rule behind a detection (HU-57).
+    "ALTER TABLE event_log ADD COLUMN rule_author TEXT;
+     ALTER TABLE event_log ADD COLUMN rule_reference TEXT;",
 ];
 
 /// The durable database: quarantine, events, exclusions, licence, settings.

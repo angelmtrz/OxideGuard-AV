@@ -8,7 +8,7 @@ use og_domain::{Event, EventFilter, EventLog, StoreError};
 const PAGE_SIZE: u32 = 500;
 
 const HEADER: &str = "id,occurred_at,kind,severity,file_path,sha256,threat_name,process_path,\
-                      pid,actor,action,details";
+                      pid,actor,action,details,rule_author,rule_reference";
 
 /// Why the export stopped. The output may hold part of the events.
 #[derive(Debug)]
@@ -83,6 +83,8 @@ fn row(event: &Event) -> String {
         text(&data.actor),
         text(&data.action),
         text(&data.details),
+        text(&data.rule_author),
+        text(&data.rule_reference),
     ];
     let mut line = fields.join(",");
     line.push_str("\r\n");
@@ -196,6 +198,8 @@ mod tests {
             actor: Some("S-1-5-18".to_owned()),
             action: Some("quarantined".to_owned()),
             details: Some("rule Test_Threat".to_owned()),
+            rule_author: Some("Ana Analyst".to_owned()),
+            rule_reference: Some("https://example.com/a.yar".to_owned()),
             ..EventData::new(at(0), EventKind::Detection, Severity::High)
         };
         let log = FakeLog {
@@ -214,11 +218,12 @@ mod tests {
             lines[1],
             format!(
                 "2,1970-01-01T00:00:00Z,detection,high,C:\\Users\\Ana\\evil.exe,{},Test.Threat,\
-                 C:\\Windows\\explorer.exe,4321,S-1-5-18,quarantined,rule Test_Threat",
+                 C:\\Windows\\explorer.exe,4321,S-1-5-18,quarantined,rule Test_Threat,\
+                 Ana Analyst,https://example.com/a.yar",
                 "ab".repeat(32)
             )
         );
-        assert_eq!(lines[2], "1,1969-12-31T23:59:59Z,scan,info,,,,,,,,");
+        assert_eq!(lines[2], "1,1969-12-31T23:59:59Z,scan,info,,,,,,,,,,");
         assert_eq!(lines[3], "");
         assert_eq!(lines.len(), 4);
     }
@@ -240,7 +245,7 @@ mod tests {
 
         assert!(csv.contains(r#","C:\a,b\c.txt","#), "{csv}");
         assert!(csv.contains(r#","say ""hi""","#), "{csv}");
-        assert!(csv.ends_with("\"line one\nline two\"\r\n"), "{csv}");
+        assert!(csv.ends_with("\"line one\nline two\",,\r\n"), "{csv}");
     }
 
     #[test]

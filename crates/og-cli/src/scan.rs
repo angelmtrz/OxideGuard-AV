@@ -117,15 +117,27 @@ pub fn run(options: &ScanOptions) -> ExitCode {
 }
 
 fn handle_threat(report: &FileReport, path: &Path, store: Option<&Store>, summary: &mut Summary) {
-    let threat = report.verdict.threat_name().unwrap_or_default();
-    println!("AMENAZA\t{threat}\t{}\t{}", report.sha256, path.display());
+    let Some(detection) = report.verdict.primary() else {
+        return;
+    };
+    // The author and the link of the rule follow the first four columns, so
+    // scripts that read those keep working (HU-57: rule licences such as
+    // DRL 1.1 require showing them).
+    println!(
+        "AMENAZA\t{}\t{}\t{}\t{}\t{}",
+        detection.rule,
+        report.sha256,
+        path.display(),
+        detection.author.as_deref().unwrap_or_default(),
+        detection.reference.as_deref().unwrap_or_default()
+    );
 
     let Some(store) = store else {
         return;
     };
     let Some(quarantine) = &store.quarantine else {
         // Recorded so the history shows it, even though nothing was done.
-        let event = detection_event(path, &report.sha256, threat, "none", now());
+        let event = detection_event(path, &report.sha256, detection, "none", now());
         if let Err(error) = store.state.record(&event) {
             eprintln!("og-cli: no se pudo registrar la deteccion: {error}");
         }
@@ -135,7 +147,7 @@ fn handle_threat(report: &FileReport, path: &Path, store: Option<&Store>, summar
     let request = QuarantineRequest {
         path,
         sha256: &report.sha256,
-        threat_name: threat,
+        detection,
         // The command line has no way to ask for confirmation (AM-12).
         allow_system_path: false,
         at: now(),
@@ -151,7 +163,7 @@ fn handle_threat(report: &FileReport, path: &Path, store: Option<&Store>, summar
             // A refused system file never reached the store, so its
             // detection is recorded here. Other failures record their own.
             if matches!(error, QuarantineError::SystemPath) {
-                let event = detection_event(path, &report.sha256, threat, "none", now());
+                let event = detection_event(path, &report.sha256, detection, "none", now());
                 let event = EventData {
                     details: Some(reason),
                     ..event

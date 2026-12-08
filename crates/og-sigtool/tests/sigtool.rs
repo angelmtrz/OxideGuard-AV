@@ -8,8 +8,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use og_signatures::testing::{TEST_KEY_ID, test_signing_key};
 use og_signatures::{PartKind, TrustedKey, verify_package};
 
-const RULE: &str =
-    r#"rule Sigtool_Test { strings: $m = "OXIDEGUARD-SIGTOOL-MARKER" condition: $m }"#;
+const RULE: &str = r#"rule Sigtool_Test {
+    meta:
+        author = "Ana Analyst"
+        license = "Detection Rule License 1.1"
+        source_url = "https://example.com/rules/core.yar"
+    strings:
+        $m = "OXIDEGUARD-SIGTOOL-MARKER"
+    condition:
+        $m
+}"#;
 const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
@@ -147,11 +155,53 @@ fn a_built_package_verifies_with_the_signing_key() {
         [
             "rules/core_rules.yar",
             "rules/extra-more.yar",
+            "notices/rule-attributions.md",
             "hashes.txt",
             "notices/drl-1.1.md"
         ]
     );
     assert_eq!(verified.parts_of(PartKind::Rules).count(), 2);
+}
+
+/// HU-57: the package carries the author, licence and source of each rule,
+/// and the tool warns about rules that name no author.
+#[test]
+fn the_package_includes_the_rule_attributions() {
+    let dir = TestDir::new();
+
+    let run = build(&dir, "7", None);
+
+    assert!(
+        run.stdout.contains("Aviso: 1 reglas no tienen autor"),
+        "{}",
+        run.stdout
+    );
+    let package = fs::read(dir.path("out.ogsig")).unwrap();
+    let key = TrustedKey::of(&test_signing_key(), TEST_KEY_ID).unwrap();
+    let verified = verify_package(&package, &[key]).unwrap();
+    let attributions = verified
+        .parts
+        .iter()
+        .find(|part| part.name == "notices/rule-attributions.md")
+        .map(|part| String::from_utf8(part.data.clone()).unwrap())
+        .unwrap();
+    assert!(attributions.contains("Este paquete contiene 2 reglas YARA"));
+    assert!(attributions.contains(
+        "| Sigtool_Test | Ana Analyst | Detection Rule License 1.1 | \
+         https://example.com/rules/core.yar |"
+    ));
+    assert!(attributions.contains("| Second | - | - | - |"));
+}
+
+#[test]
+fn a_notice_cannot_take_the_name_of_the_generated_file() {
+    let dir = TestDir::new();
+    dir.write("src/notices/rule-attributions.md", b"forged credits");
+
+    let run = build(&dir, "7", None);
+
+    assert_eq!(run.code, 2);
+    assert!(!dir.path("out.ogsig").exists());
 }
 
 #[test]

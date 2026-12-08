@@ -141,7 +141,7 @@ fn run_events(options: &EventsOptions) -> Result<(), String> {
         };
         let _ = writeln!(
             stdout,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             event.id.0,
             data.occurred_at,
             data.kind.as_str(),
@@ -149,7 +149,9 @@ fn run_events(options: &EventsOptions) -> Result<(), String> {
             field(&data.action),
             field(&data.threat_name),
             field(&data.file_path),
-            field(&data.details)
+            field(&data.details),
+            field(&data.rule_author),
+            field(&data.rule_reference)
         );
     }
     let _ = writeln!(stdout, "Mostrados: {} de {}", page.events.len(), page.total);

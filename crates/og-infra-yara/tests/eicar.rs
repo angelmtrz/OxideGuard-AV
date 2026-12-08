@@ -117,3 +117,90 @@ fn the_engine_id_matches_the_locked_yara_x_version() {
 
     assert_eq!(og_infra_yara::ENGINE_ID, format!("yara-x {version}"));
 }
+
+const ATTRIBUTED_RULES: &str = r#"
+rule With_Source {
+    meta:
+        author = "Ana Analyst"
+        reference = "https://example.com/report"
+        source_url = "https://github.com/example/rules/blob/main/a.yar"
+        license = "Detection Rule License 1.1"
+    strings:
+        $m = "ATTRIBUTION-MARKER"
+    condition:
+        $m
+}
+rule With_Reference_Only {
+    meta:
+        author = "Bob"
+        reference = "https://example.com/other"
+    strings:
+        $m = "ATTRIBUTION-MARKER"
+    condition:
+        $m
+}
+rule Without_Metadata {
+    strings:
+        $m = "ATTRIBUTION-MARKER"
+    condition:
+        $m
+}
+"#;
+
+/// HU-57: every detection carries the author and the link of its rule.
+#[test]
+fn detections_carry_the_author_and_link_of_the_rule() {
+    let engine = YaraEngine::from_sources([ATTRIBUTED_RULES]).unwrap();
+
+    let detections = engine.scan(b"... ATTRIBUTION-MARKER ...").unwrap();
+
+    let found: Vec<(&str, Option<&str>, Option<&str>)> = detections
+        .iter()
+        .map(|d| (d.rule.as_str(), d.author.as_deref(), d.reference.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                "With_Source",
+                Some("Ana Analyst"),
+                Some("https://github.com/example/rules/blob/main/a.yar")
+            ),
+            (
+                "With_Reference_Only",
+                Some("Bob"),
+                Some("https://example.com/other")
+            ),
+            ("Without_Metadata", None, None),
+        ]
+    );
+}
+
+#[test]
+fn attributions_list_every_rule_with_its_licence() {
+    let engine = YaraEngine::from_sources([ATTRIBUTED_RULES]).unwrap();
+
+    let attributions = engine.attributions();
+
+    assert_eq!(attributions.len(), 3);
+    assert_eq!(
+        attributions[0].license.as_deref(),
+        Some("Detection Rule License 1.1")
+    );
+    assert_eq!(attributions[2].author, None);
+}
+
+/// Serialized rules keep their metadata.
+#[test]
+fn attributions_survive_serialization() {
+    let engine = YaraEngine::from_sources([ATTRIBUTED_RULES]).unwrap();
+
+    let loaded = YaraEngine::from_serialized(&engine.serialize().unwrap()).unwrap();
+
+    assert_eq!(
+        loaded.scan(b"ATTRIBUTION-MARKER").unwrap()[0]
+            .author
+            .as_deref(),
+        Some("Ana Analyst")
+    );
+}

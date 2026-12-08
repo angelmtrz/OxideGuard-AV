@@ -17,8 +17,8 @@ pub(crate) fn insert_event(connection: &Connection, event: &EventData) -> rusqli
     connection.execute(
         "INSERT INTO event_log
          (occurred_at, kind, severity, file_path, sha256, threat_name, process_path, pid,
-          user_sid, action_taken, details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+          user_sid, action_taken, details, rule_author, rule_reference)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             event.occurred_at.to_string(),
             event.kind.as_str(),
@@ -31,6 +31,8 @@ pub(crate) fn insert_event(connection: &Connection, event: &EventData) -> rusqli
             event.actor,
             event.action,
             event.details,
+            event.rule_author,
+            event.rule_reference,
         ],
     )?;
     Ok(connection.last_insert_rowid())
@@ -60,7 +62,8 @@ pub(crate) fn sha256(bytes: Option<Vec<u8>>) -> Option<Sha256> {
 }
 
 const COLUMNS: &str = "id, occurred_at, kind, severity, file_path, sha256, threat_name, \
-                       process_path, pid, user_sid, action_taken, details";
+                       process_path, pid, user_sid, action_taken, details, rule_author, \
+                       rule_reference";
 
 fn event(row: &Row<'_>) -> rusqlite::Result<Event> {
     let kind: String = row.get(2)?;
@@ -83,6 +86,8 @@ fn event(row: &Row<'_>) -> rusqlite::Result<Event> {
             actor: row.get(9)?,
             action: row.get(10)?,
             details: row.get(11)?,
+            rule_author: row.get(12)?,
+            rule_reference: row.get(13)?,
         },
     })
 }

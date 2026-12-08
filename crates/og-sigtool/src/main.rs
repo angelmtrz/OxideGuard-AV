@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use og_domain::Timestamp;
 use og_infra_fs::{MemoryHashBlocklist, RuleSource, load_rule_sources};
-use og_infra_yara::YaraEngine;
+use og_infra_yara::{RuleAttribution, YaraEngine};
 use og_signatures::{
     MAX_VERSION, PartData, PartKind, SigningKey, TrustedKey, build_package, trusted_keys,
     verify_package,
@@ -225,9 +225,18 @@ fn build(args: &[OsString]) -> Result<(), Failure> {
     let engine = YaraEngine::from_sources(sources.iter().map(|source| source.text.as_str()))
         .map_err(|error| Failure::Invalid(format!("las reglas no compilan\n{error}")))?;
     let rules_count = engine.rule_count();
+    let attributions = engine.attributions();
     drop(engine);
 
     let mut parts = rule_parts(&rules_path, sources)?;
+    let without_author = attributions
+        .iter()
+        .filter(|rule| rule.author.is_none())
+        .count();
+    parts.push(PartData {
+        name: ATTRIBUTIONS_PART.to_owned(),
+        data: attributions_text(&attributions).into_bytes(),
+    });
     if let Some(path) = options.path("--hashes") {
         let text = fs::read_to_string(&path).map_err(|error| io(&path, error))?;
         MemoryHashBlocklist::parse(&text)
@@ -238,7 +247,14 @@ fn build(args: &[OsString]) -> Result<(), Failure> {
         });
     }
     if let Some(folder) = options.path("--notices") {
-        parts.extend(notice_parts(&folder)?);
+        for part in notice_parts(&folder)? {
+            if part.name == ATTRIBUTIONS_PART {
+                return Err(Failure::Usage(format!(
+                    "{ATTRIBUTIONS_PART} lo genera la herramienta; cambia el nombre de ese archivo"
+                )));
+            }
+            parts.push(part);
+        }
     }
 
     // Checked before writing: the key must be the one named.
@@ -263,7 +279,47 @@ fn build(args: &[OsString]) -> Result<(), Failure> {
             .count(),
         package.len()
     );
+    if without_author > 0 {
+        println!(
+            "Aviso: {without_author} reglas no tienen autor en sus metadatos; sus detecciones \
+             se mostraran sin atribucion"
+        );
+    }
     Ok(())
+}
+
+/// Part that lists who wrote each rule (HU-57). Rule licences such as
+/// DRL 1.1 require crediting the authors wherever the rules are shipped.
+const ATTRIBUTIONS_PART: &str = "notices/rule-attributions.md";
+
+/// The attributions file, generated from the metadata of every rule.
+fn attributions_text(rules: &[RuleAttribution]) -> String {
+    // A `|` would break the table, and a line break would end it.
+    let cell = |value: &Option<String>| {
+        value
+            .as_deref()
+            .unwrap_or("-")
+            .replace('|', "\\|")
+            .replace(['\r', '\n'], " ")
+    };
+    let mut text = format!(
+        "# Atribuciones de las reglas\n\n\
+         Este paquete contiene {} reglas YARA. Cada deteccion muestra el autor y el enlace de \
+         la regla que la produjo.\n\n\
+         | Regla | Autor | Licencia | Fuente |\n\
+         | --- | --- | --- | --- |\n",
+        rules.len()
+    );
+    for rule in rules {
+        text.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            rule.rule,
+            cell(&rule.author),
+            cell(&rule.license),
+            cell(&rule.reference)
+        ));
+    }
+    text
 }
 
 /// Names each rule file after its path below the rules folder, in the form
