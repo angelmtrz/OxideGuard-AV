@@ -9,3 +9,7 @@ ui/node_modules/
 ui/dist/
 ui/src-tauri/target/
 ui/src-tauri/gen/
+ui/src-tauri/binaries/
+
+# Design documents, kept locally and out of the repository.
+/docs/

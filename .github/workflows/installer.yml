@@ -1,0 +1,28 @@
+# HU-25: builds the installer on demand and keeps it as an artifact. It is
+# unsigned until a certificate is configured (OG_SIGN_* in the script).
+name: Instalador
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Construir el instalador
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oxideguard-installer
+          path: ui/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

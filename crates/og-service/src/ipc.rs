@@ -6,8 +6,8 @@ use std::sync::Arc;
 use og_application::{DeleteQuarantined, DeleteQuarantinedError, ManageExclusionsError};
 use og_domain::{
     Event, EventData, EventFilter, EventId, EventKind, EventLog, ExclusionError, ExclusionId,
-    ExclusionKind, QuarantineId, QuarantineItem, QuarantineStatus, QuarantineStore, Severity,
-    SignatureVersionStore, StoredExclusion, Timestamp,
+    ExclusionKind, QuarantineId, QuarantineItem, QuarantineStatus, QuarantineStore,
+    SETTING_UPDATE_URL, SettingStore, Severity, SignatureVersionStore, StoredExclusion, Timestamp,
 };
 use og_infra_ipc::{ClientIdentity, RequestHandler};
 use og_proto::{
@@ -53,6 +53,12 @@ impl Handler {
             request::Body::GetScanProgress(_) => crate::scans::progress(&self.services)
                 .map(response::Body::Scan)
                 .ok_or_else(|| failure(ErrorCode::NotFound, "no scan has run yet")),
+            request::Body::GetSettings(_) => self
+                .services
+                .state
+                .setting(SETTING_UPDATE_URL)
+                .map(|update_url| response::Body::Settings(og_proto::Settings { update_url }))
+                .map_err(internal),
         };
         result.unwrap_or_else(response::Body::Error)
     }
@@ -341,7 +347,8 @@ fn sensitive_operation(body: &request::Body) -> Option<&'static str> {
         | request::Body::CheckForUpdates(_)
         | request::Body::StartScan(_)
         | request::Body::ControlScan(_)
-        | request::Body::GetScanProgress(_) => None,
+        | request::Body::GetScanProgress(_)
+        | request::Body::GetSettings(_) => None,
     }
 }
 

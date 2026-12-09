@@ -138,8 +138,16 @@ export interface UpdateCheck {
   message: string | null;
 }
 
+export interface Settings {
+  /** Where signature updates come from; null means automatic updates are off. */
+  update_url: string | null;
+}
+
 export const api = {
   status: () => invoke<ServiceStatus>("status"),
+  settings: () => invoke<Settings>("settings"),
+  /** The view a notification asked for when it opened the window. */
+  launchView: () => invoke<"home" | "quarantine">("launch_view"),
   events: (filter: HistoryFilter, beforeId: number | null, limit: number) =>
     invoke<EventPage>("events", { filter, beforeId, limit }),
   /** Writes the filtered history to the Downloads folder; returns where. */
@@ -159,6 +167,8 @@ export const api = {
   deleteQuarantined: (id: number) => invoke<void>("delete_quarantined", { id }),
   restoreQuarantined: (id: number, excludeHash: boolean, to: string | null) =>
     invoke<void>("restore_quarantined", { id, excludeHash, to }),
+  /** null clears the address and turns automatic updates off. */
+  setUpdateUrl: (url: string | null) => invoke<void>("set_update_url", { url }),
 };
 
 /** "2026-12-08T10:00:00Z" as a local date and time. */

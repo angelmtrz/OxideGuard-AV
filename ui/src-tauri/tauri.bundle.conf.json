@@ -1,0 +1,18 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "OxideGuard",
+    "shortDescription": "Antivirus ligero para Windows",
+    "externalBin": ["binaries/og-service", "binaries/og-cli"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": ["Spanish", "English"],
+        "installerHooks": "installer-hooks.nsh"
+      }
+    }
+  }
+}

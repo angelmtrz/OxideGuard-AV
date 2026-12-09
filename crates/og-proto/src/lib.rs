@@ -33,7 +33,7 @@ pub struct Request {
     pub id: u64,
     #[prost(
         oneof = "request::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21"
     )]
     pub body: Option<request::Body>,
 }
@@ -63,6 +63,8 @@ pub mod request {
         ControlScan(super::ControlScan),
         #[prost(message, tag = "20")]
         GetScanProgress(super::GetScanProgress),
+        #[prost(message, tag = "21")]
+        GetSettings(super::GetSettings),
     }
 }
 
@@ -144,6 +146,18 @@ pub struct ControlScan {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetScanProgress {}
 
+/// The settings in effect, as the service reads them (HU-23).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetSettings {}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Settings {
+    /// Where signature updates come from; absent when none is set and
+    /// automatic updates are therefore off.
+    #[prost(string, optional, tag = "1")]
+    pub update_url: Option<String>,
+}
+
 /// Where a scan stands.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScanProgress {
@@ -179,7 +193,10 @@ pub struct ScanProgress {
 pub struct Response {
     #[prost(uint64, tag = "1")]
     pub id: u64,
-    #[prost(oneof = "response::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
+    #[prost(
+        oneof = "response::Body",
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
+    )]
     pub body: Option<response::Body>,
 }
 
@@ -204,6 +221,8 @@ pub mod response {
         Update(super::UpdateResult),
         #[prost(message, tag = "18")]
         Scan(super::ScanProgress),
+        #[prost(message, tag = "19")]
+        Settings(super::Settings),
     }
 }
 

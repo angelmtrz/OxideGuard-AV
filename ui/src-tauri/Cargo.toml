@@ -21,6 +21,10 @@ og-proto = { path = "../../crates/og-proto" }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "=2.12.7", features = [] }
 
+# Windows notifications (HU-24). Same version Tauri already brings in.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

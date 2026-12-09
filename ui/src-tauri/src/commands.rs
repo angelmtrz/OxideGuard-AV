@@ -11,8 +11,8 @@ use og_domain::{
 };
 use og_infra_ipc::{ClientError, PipeClient, ServerCheck};
 use og_proto::{
-    CheckForUpdates, ControlScan, ErrorCode, GetStatus, ListEvents, ListExclusions, ListQuarantine,
-    ScanProgress, StartScan, UpdateOutcome, request, response,
+    CheckForUpdates, ControlScan, ErrorCode, GetSettings, GetStatus, ListEvents, ListExclusions,
+    ListQuarantine, ScanProgress, StartScan, UpdateOutcome, request, response,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,11 +95,14 @@ fn service_error(failure: &og_proto::Failure) -> UiError {
     UiError::new(kind, failure.message.clone())
 }
 
-fn connect() -> Result<PipeClient, UiError> {
+pub(crate) fn connect() -> Result<PipeClient, UiError> {
     PipeClient::connect(&pipe_name(), &expected_service()).map_err(client_error)
 }
 
-fn call_blocking(client: &mut PipeClient, body: request::Body) -> Result<response::Body, UiError> {
+pub(crate) fn call_blocking(
+    client: &mut PipeClient,
+    body: request::Body,
+) -> Result<response::Body, UiError> {
     match client.call(body).map_err(client_error)? {
         response::Body::Error(failure) => Err(service_error(&failure)),
         body => Ok(body),
@@ -509,6 +512,50 @@ pub async fn check_for_updates() -> Result<UpdateCheck, UiError> {
     }
 }
 
+/// The view to open first: a click on a notification starts the window with
+/// an `oxideguard:` link (HU-24). Anything else opens the dashboard.
+#[tauri::command]
+pub fn launch_view() -> &'static str {
+    view_for(std::env::args().nth(1).as_deref())
+}
+
+fn view_for(argument: Option<&str>) -> &'static str {
+    match argument {
+        Some(link) if link.trim_end_matches('/') == "oxideguard:quarantine" => "quarantine",
+        _ => "home",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettingsInfo {
+    update_url: Option<String>,
+}
+
+/// HU-23: the settings as the service reads them, never as the window
+/// last set them.
+#[tauri::command]
+pub async fn settings() -> Result<SettingsInfo, UiError> {
+    match call(request::Body::GetSettings(GetSettings {})).await? {
+        response::Body::Settings(settings) => Ok(SettingsInfo {
+            update_url: settings.update_url,
+        }),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Sets the update address, or clears it with `None`, in the elevated
+/// helper, which checks it before saving it.
+#[tauri::command]
+pub async fn set_update_url(url: Option<String>) -> Result<(), UiError> {
+    let mut args = vec!["settings".to_owned(), "update-url".to_owned()];
+    match url.filter(|url| !url.trim().is_empty()) {
+        Some(url) => args.push(url.trim().to_owned()),
+        None => args.push("--clear".to_owned()),
+    }
+    args.extend(["--data-dir".to_owned(), data_dir().display().to_string()]);
+    elevated(args).await
+}
+
 /// Exit codes of `og-cli` the window tells apart.
 const CLI_NOT_AUTHORIZED: u32 = 3;
 const CLI_DESTINATION: u32 = 4;
@@ -677,6 +724,15 @@ mod tests {
         assert_eq!(helper_result(4).unwrap_err().kind, "destination");
         assert_eq!(helper_result(5).unwrap_err().kind, "corrupt");
         assert_eq!(helper_result(2).unwrap_err().kind, "failed");
+    }
+
+    #[test]
+    fn only_known_links_choose_the_first_view() {
+        assert_eq!(view_for(Some("oxideguard:quarantine")), "quarantine");
+        assert_eq!(view_for(Some("oxideguard:quarantine/")), "quarantine");
+        assert_eq!(view_for(Some("oxideguard:home")), "home");
+        assert_eq!(view_for(Some("oxideguard:../../etc")), "home");
+        assert_eq!(view_for(None), "home");
     }
 
     #[test]

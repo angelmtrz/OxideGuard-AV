@@ -490,6 +490,17 @@ mod pipe {
         let service = Running::start(&dir);
         let mut client = service.client();
 
+        // HU-23: the window shows the address the service reads.
+        let settings = client
+            .call(request::Body::GetSettings(og_proto::GetSettings {}))
+            .unwrap();
+        assert_eq!(
+            settings,
+            response::Body::Settings(og_proto::Settings {
+                update_url: Some(format!("http://127.0.0.1:{indexes}/latest")),
+            })
+        );
+
         let first = check_for_updates(&mut client);
         let after = status(&mut client).signatures.unwrap();
         let second = check_for_updates(&mut client);

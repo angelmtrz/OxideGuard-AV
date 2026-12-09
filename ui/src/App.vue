@@ -64,6 +64,7 @@ function schedule() {
 }
 
 onMounted(async () => {
+  current.value = await api.launchView().catch(() => "home" as const);
   await refresh();
   schedule();
 });
@@ -116,7 +117,7 @@ function refreshSoon() {
           @open-quarantine="current = 'quarantine'"
         />
         <QuarantineView v-else-if="current === 'quarantine'" @lost="lost" @changed="refreshSoon" />
-        <SettingsView v-else @lost="lost" />
+        <SettingsView v-else :status="status" @lost="lost" />
       </main>
     </div>
   </div>
