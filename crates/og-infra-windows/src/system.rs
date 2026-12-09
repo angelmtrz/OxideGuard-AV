@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Threading::{
 /// `GetDriveTypeW` result for a local disk.
 const DRIVE_FIXED: u32 = 3;
 
-pub(crate) fn wide(text: &str) -> Vec<u16> {
+fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain([0]).collect()
 }
 
@@ -76,16 +76,4 @@ pub fn user_profile(sid: &str) -> Option<PathBuf> {
 pub fn enter_background_mode() -> bool {
     // SAFETY: GetCurrentThread returns a pseudo-handle that needs no closing.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 }
-}
-
-pub fn cancel_blocking_io<T>(thread: &std::thread::JoinHandle<T>) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::IO::CancelSynchronousIo;
-
-    // SAFETY: the handle is valid because `thread` is borrowed for the whole
-    // call, and the handle a JoinHandle holds has every access right,
-    // including THREAD_TERMINATE, which this function needs. Cancelling only
-    // makes the thread's pending synchronous call fail; it does not touch
-    // its memory.
-    unsafe { CancelSynchronousIo(thread.as_raw_handle()) != 0 }
 }

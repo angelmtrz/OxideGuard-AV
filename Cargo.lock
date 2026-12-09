@@ -785,9 +785,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1610,13 +1610,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "og-infra-monitor"
-version = "0.1.0"
-dependencies = [
- "og-infra-windows",
-]
-
-[[package]]
 name = "og-infra-sqlite"
 version = "0.1.0"
 dependencies = [
@@ -1668,7 +1661,6 @@ dependencies = [
  "og-domain",
  "og-infra-fs",
  "og-infra-ipc",
- "og-infra-monitor",
  "og-infra-sqlite",
  "og-infra-update",
  "og-infra-windows",

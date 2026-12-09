@@ -7,7 +7,6 @@
 mod core;
 mod ipc;
 mod log;
-mod monitor;
 mod scans;
 mod signatures;
 mod updates;
@@ -24,10 +23,8 @@ Uso:
   og-service                        Ejecutar como servicio de Windows (lo inicia el sistema)
   og-service install                Instalar e iniciar el servicio (requiere administrador)
   og-service uninstall              Detener y eliminar el servicio (requiere administrador)
-  og-service console [--data-dir <RUTA>] [--pipe <NOMBRE>] [--trace-monitor]
-                                    Ejecutar en esta consola hasta pulsar Intro;
-                                    --trace-monitor anota en el registro cada
-                                    cambio de archivo y cada programa iniciado
+  og-service console [--data-dir <RUTA>] [--pipe <NOMBRE>]
+                                    Ejecutar en esta consola hasta pulsar Intro
   og-service compile-signatures --data-dir <RUTA>
                                     Uso interno: recompilar las firmas en uso
   og-service install-signatures --data-dir <RUTA> --package <ARCHIVO>
@@ -103,24 +100,17 @@ struct ConsoleOptions {
     /// Debug builds only: every client counts as an elevated administrator,
     /// so tests can exercise the protected operations without elevation.
     trust_clients: bool,
-    /// Every change and process start seen is written to the log.
-    trace_monitor: bool,
 }
 
 fn console_options(options: &[&str]) -> Option<ConsoleOptions> {
     let mut data_dir = None;
     let mut pipe = None;
     let mut trust_clients = false;
-    let mut trace_monitor = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         let slot = match *option {
             "--data-dir" => &mut data_dir,
             "--pipe" => &mut pipe,
-            "--trace-monitor" => {
-                trace_monitor = true;
-                continue;
-            }
             "--test-trust-clients" if cfg!(debug_assertions) => {
                 trust_clients = true;
                 continue;
@@ -135,18 +125,12 @@ fn console_options(options: &[&str]) -> Option<ConsoleOptions> {
         data_dir: data_dir.map_or_else(core::default_data_dir, PathBuf::from),
         pipe: pipe.unwrap_or(og_proto::PIPE_NAME).to_owned(),
         trust_clients,
-        trace_monitor,
     })
 }
 
 fn console(options: &ConsoleOptions) -> Result<(), String> {
     let data_dir = &options.data_dir;
-    let core = core::Core::start(
-        data_dir,
-        &options.pipe,
-        options.trust_clients,
-        options.trace_monitor,
-    )?;
+    let core = core::Core::start(data_dir, &options.pipe, options.trust_clients)?;
 
     // Written without `println!`, which panics if the console has gone away:
     // losing the console must not bring the service down.

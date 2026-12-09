@@ -135,10 +135,6 @@ fn print(body: &response::Body) {
                 status.last_scan_at.as_deref().unwrap_or("ninguno")
             );
             println!("En cuarentena: {}", status.quarantined_items);
-            println!(
-                "Vigilancia desde el inicio del servicio: {} cambios de archivos, {} programas iniciados",
-                status.monitored_file_changes, status.monitored_process_starts
-            );
         }
         response::Body::Update(result) => match result.outcome() {
             UpdateOutcome::Installed => {

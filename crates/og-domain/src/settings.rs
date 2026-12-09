@@ -18,14 +18,4 @@ pub trait SettingStore: Send + Sync {
         at: Timestamp,
         audit: &EventData,
     ) -> Result<(), StoreError>;
-
-    /// Sets a value the service keeps for its own use, such as how far it
-    /// has read a log. It records no event: it is not a configuration
-    /// change, and it is written too often to fill the history with.
-    fn set_internal_setting(&self, key: &str, value: &str, at: Timestamp)
-    -> Result<(), StoreError>;
 }
-
-/// Prefix of the setting that records how far the change journal of a
-/// volume has been read (HU-29), followed by the drive, as `usn_cursor:C:`.
-pub const SETTING_USN_CURSOR_PREFIX: &str = "usn_cursor:";

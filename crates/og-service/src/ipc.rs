@@ -2,7 +2,6 @@
 //! (HU-18).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use og_application::{DeleteQuarantined, DeleteQuarantinedError, ManageExclusionsError};
 use og_domain::{
@@ -65,7 +64,6 @@ impl Handler {
     }
 
     fn status(&self) -> Result<response::Body, Failure> {
-        let monitor = &self.services.monitor;
         let state = &self.services.state;
         let loaded = self
             .services
@@ -111,8 +109,6 @@ impl Handler {
             last_scan_at: last_scan,
             quarantined_items: quarantined,
             scan: crate::scans::progress(&self.services),
-            monitored_file_changes: monitor.file_changes.load(Ordering::Relaxed),
-            monitored_process_starts: monitor.process_starts.load(Ordering::Relaxed),
         }))
     }
 

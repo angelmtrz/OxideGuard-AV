@@ -236,7 +236,7 @@ pub struct Status {
     /// Absent when no signatures are installed or they could not be loaded.
     #[prost(message, optional, tag = "3")]
     pub signatures: Option<SignatureStatus>,
-    /// False until the changes seen in real time are analysed (HU-31, HU-32).
+    /// False until the driver exists (milestone M3).
     #[prost(bool, tag = "4")]
     pub real_time_protection: bool,
     #[prost(string, optional, tag = "5")]
@@ -246,13 +246,6 @@ pub struct Status {
     /// The scan in progress, or the last one if none is running.
     #[prost(message, optional, tag = "7")]
     pub scan: Option<ScanProgress>,
-    /// File changes seen by real-time watching since the service started,
-    /// leaving out its own (HU-29).
-    #[prost(uint64, tag = "8")]
-    pub monitored_file_changes: u64,
-    /// Process starts seen since the service started (HU-30).
-    #[prost(uint64, tag = "9")]
-    pub monitored_process_starts: u64,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

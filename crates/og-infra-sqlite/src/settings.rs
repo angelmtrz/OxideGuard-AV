@@ -24,30 +24,19 @@ impl SettingStore for StateDb {
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(store_error)?;
         match value {
-            Some(value) => transaction.execute(UPSERT, params![key, value, at.to_string()]),
+            Some(value) => transaction.execute(
+                "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO UPDATE SET
+                   value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, at.to_string()],
+            ),
             None => transaction.execute("DELETE FROM setting WHERE key = ?1", [key]),
         }
         .map_err(store_error)?;
         insert_event(&transaction, audit).map_err(store_error)?;
         transaction.commit().map_err(store_error)
     }
-
-    fn set_internal_setting(
-        &self,
-        key: &str,
-        value: &str,
-        at: Timestamp,
-    ) -> Result<(), StoreError> {
-        self.lock()
-            .execute(UPSERT, params![key, value, at.to_string()])
-            .map(|_| ())
-            .map_err(store_error)
-    }
 }
-
-const UPSERT: &str = "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
-                      ON CONFLICT (key) DO UPDATE SET
-                        value = excluded.value, updated_at = excluded.updated_at";
 
 #[cfg(test)]
 mod tests {
@@ -89,23 +78,6 @@ mod tests {
         assert_eq!(db.setting("update_url"), Ok(None));
         let page = db.query(&EventFilter::default(), None, 10).unwrap();
         assert_eq!(page.total, 3);
-    }
-
-    #[test]
-    fn an_internal_setting_records_no_event() {
-        let dir = TestDir::new();
-        let db = open(&dir);
-
-        db.set_internal_setting("usn_cursor:C:", "7:100", at())
-            .unwrap();
-        db.set_internal_setting("usn_cursor:C:", "7:200", at())
-            .unwrap();
-
-        assert_eq!(db.setting("usn_cursor:C:"), Ok(Some("7:200".to_owned())));
-        assert_eq!(
-            db.query(&EventFilter::default(), None, 10).unwrap().total,
-            0
-        );
     }
 
     #[test]
