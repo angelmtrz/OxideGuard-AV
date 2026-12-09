@@ -208,7 +208,6 @@ const kindLabel: Record<EventKind, string> = {
   scan: "Escaneo",
   update: "Actualización",
   config: "Configuración",
-  license: "Licencia",
   error: "Error",
 };
 

@@ -103,9 +103,12 @@ const MIGRATIONS: &[&str] = &[
     // Version 3: author and link of the rule behind a detection (HU-57).
     "ALTER TABLE event_log ADD COLUMN rule_author TEXT;
      ALTER TABLE event_log ADD COLUMN rule_reference TEXT;",
+    // Version 4: no paid edition any more, so no licence to keep. The event
+    // kind 'license' stays allowed by the old CHECK but is never written.
+    "DROP TABLE license;",
 ];
 
-/// The durable database: quarantine, events, exclusions, licence, settings.
+/// The durable database: quarantine, events, exclusions, settings.
 ///
 /// It implements the domain ports for the event history, the exclusions and
 /// the quarantine record. They share one connection, which is what lets a
@@ -170,7 +173,6 @@ mod tests {
             [
                 "event_log",
                 "exclusion",
-                "license",
                 "quarantine_item",
                 "scan_job",
                 "setting",

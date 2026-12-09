@@ -148,7 +148,7 @@ onMounted(() => Promise.all([load(), loadSettings()]));
         Protección en tiempo real:
         <strong>{{ status.real_time_protection ? "activada" : "no disponible" }}</strong>
         <span v-if="!status.real_time_protection" class="block text-slate-600 dark:text-slate-400">
-          Llegará con el controlador de archivos. Mientras tanto, OxideGuard analiza bajo demanda y
+          Llegará en una próxima versión. Mientras tanto, OxideGuard analiza bajo demanda y
           Microsoft Defender sigue protegiendo el equipo.
         </span>
       </p>
@@ -302,10 +302,10 @@ onMounted(() => Promise.all([load(), loadSettings()]));
     </section>
 
     <section class="space-y-2">
-      <h2 class="text-lg font-semibold">Licencia</h2>
+      <h2 class="text-lg font-semibold">Acerca de</h2>
       <p class="text-sm">
-        Edición <strong>Free</strong>. Las funciones Pro (anti-ransomware, protección USB) llegarán
-        en una versión posterior.
+        OxideGuard es software libre, con licencia MPL-2.0. Todas sus funciones están disponibles
+        para todos.
       </p>
     </section>
   </div>

@@ -77,7 +77,7 @@ export interface ServiceStatus {
   scan: ScanInfo | null;
 }
 
-export type EventKind = "detection" | "scan" | "update" | "config" | "license" | "error";
+export type EventKind = "detection" | "scan" | "update" | "config" | "error";
 export type Severity = "info" | "warning" | "high";
 
 export interface EventItem {

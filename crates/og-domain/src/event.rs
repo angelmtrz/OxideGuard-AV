@@ -25,17 +25,15 @@ pub enum EventKind {
     Update,
     /// A change to the configuration, such as an exclusion.
     Config,
-    License,
     Error,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 6] = [
+    pub const ALL: [EventKind; 5] = [
         EventKind::Detection,
         EventKind::Scan,
         EventKind::Update,
         EventKind::Config,
-        EventKind::License,
         EventKind::Error,
     ];
 
@@ -46,7 +44,6 @@ impl EventKind {
             EventKind::Scan => "scan",
             EventKind::Update => "update",
             EventKind::Config => "config",
-            EventKind::License => "license",
             EventKind::Error => "error",
         }
     }

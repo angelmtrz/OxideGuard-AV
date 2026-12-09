@@ -82,7 +82,6 @@ function refreshSoon() {
       class="flex items-center justify-between border-b border-slate-200 px-5 py-3 dark:border-slate-800"
     >
       <h1 class="text-base font-semibold">OxideGuard AV</h1>
-      <span class="text-sm text-slate-500 dark:text-slate-400">Edición Free</span>
     </header>
 
     <div class="flex min-h-0 flex-1">

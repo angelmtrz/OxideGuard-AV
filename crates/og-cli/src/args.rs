@@ -61,7 +61,7 @@ events: muestra el historial, del mas reciente al mas antiguo.
   --from <FECHA>       Desde esta fecha, incluida (AAAA-MM-DD o
                        AAAA-MM-DDTHH:MM:SSZ, en UTC)
   --until <FECHA>      Hasta esta fecha, sin incluirla
-  --kind <TIPO>        detection, scan, update, config, license o error
+  --kind <TIPO>        detection, scan, update, config o error
   --severity <NIVEL>   info, warning o high
   --limit <N>          Mostrar como mucho N eventos (por defecto 50)
   --csv <ARCHIVO>      Exportar todos los eventos del filtro a CSV en lugar
