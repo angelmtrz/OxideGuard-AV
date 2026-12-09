@@ -13,3 +13,5 @@
 #
 # While this list is empty, release builds accept no package. Debug builds
 # also trust the public test key from og_signatures::testing.
+og-2026-a 6ef28252bbc63f505f097322549d8f86616e34d582e6647ba11c0314bcde7468
+og-2026-b d758f8143d574bc6b11fef591d4a5e5396cf5f277f1f50b6ad68518b1508735a
