@@ -110,7 +110,8 @@ impl RunningScan {
             quarantined: Some(counters.quarantined),
             current_path: counters.current,
             started_at: self.started_at.to_string(),
-            finished_at: None,
+            // A job just finished is still here until it leaves its slot.
+            finished_at: counters.status.is_finished().then(|| now().to_string()),
             elapsed_seconds: self.started.elapsed().as_secs(),
         }
     }
@@ -118,10 +119,15 @@ impl RunningScan {
     /// Waits while paused; returns false if the job was cancelled.
     fn keep_going(&self) -> bool {
         let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        if requests.paused && !requests.cancelled {
+            // Marked here, by the worker, so "paused" means it really stopped.
+            self.update(|counters| counters.status = ScanStatus::Paused);
+        }
         let requests = self
             .wake
             .wait_while(requests, |requests| requests.paused && !requests.cancelled)
             .unwrap_or_else(PoisonError::into_inner);
+        self.update(|counters| counters.status = ScanStatus::Running);
         !requests.cancelled
     }
 
@@ -271,18 +277,7 @@ pub fn control(services: &Services, action: Control) -> bool {
         }
         job.wake.notify_all();
     }
-    if !matches!(action, Control::Cancel) {
-        let status = match action {
-            Control::Pause => ScanStatus::Paused,
-            _ => ScanStatus::Running,
-        };
-        job.update(|counters| {
-            if !counters.status.is_finished() {
-                counters.status = status;
-            }
-        });
-        let _ = services.state.save(&job.record());
-    }
+    // The status changes when the worker actually stops or resumes.
     true
 }
 
@@ -458,11 +453,13 @@ fn scan_one(
 }
 
 fn finish(services: &Services, job: &RunningScan, status: ScanStatus) {
-    job.update(|counters| {
-        counters.status = status;
-        counters.current = None;
-    });
-    let record = job.record();
+    // Recorded first and shown as finished last: whoever sees the job as
+    // finished also finds its record and its event.
+    let record = ScanJob {
+        status,
+        finished_at: Some(now()),
+        ..job.record()
+    };
     let _ = services.state.save(&record);
 
     let counters = job.counters();
@@ -493,6 +490,10 @@ fn finish(services: &Services, job: &RunningScan, status: ScanStatus) {
         job.id.0,
         status.as_str()
     ));
+    job.update(|counters| {
+        counters.status = status;
+        counters.current = None;
+    });
 
     // The job is over: another one may start.
     let mut slot = services.scan.lock().unwrap_or_else(PoisonError::into_inner);

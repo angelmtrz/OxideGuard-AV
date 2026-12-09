@@ -237,6 +237,22 @@ fn io_error(error: io::Error) -> VaultError {
 fn open_for_isolation(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // Antivirus and indexers open new files for a moment; wait them out
+    // instead of leaving the threat in place. Up to about one second.
+    for _ in 0..10 {
+        match File::options()
+            .access_mode(win::GENERIC_READ | win::DELETE)
+            .share_mode(win::FILE_SHARE_READ)
+            .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
     File::options()
         .access_mode(win::GENERIC_READ | win::DELETE)
         .share_mode(win::FILE_SHARE_READ)

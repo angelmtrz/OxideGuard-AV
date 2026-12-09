@@ -15,6 +15,12 @@ fn main() {
             commands::quarantine,
             commands::exclusions,
             commands::check_for_updates,
+            commands::start_scan,
+            commands::start_custom_scan,
+            commands::control_scan,
+            commands::export_events,
+            commands::delete_quarantined,
+            commands::restore_quarantined,
             commands::add_exclusion,
             commands::remove_exclusion,
         ])

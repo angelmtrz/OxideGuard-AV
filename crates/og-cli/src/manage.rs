@@ -159,7 +159,44 @@ fn run_events(options: &EventsOptions) -> Result<(), String> {
 }
 
 pub fn quarantine(data_dir: &Path, command: &QuarantineCommand) -> ExitCode {
+    if let QuarantineCommand::Restore {
+        id,
+        to,
+        exclude_hash,
+    } = command
+    {
+        let result = open_state(data_dir)
+            .map_err(RestoreFailure::from)
+            .and_then(|state| restore(data_dir, state, *id, to.as_deref(), *exclude_hash));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!("og-cli: {}", failure.message);
+                ExitCode::from(failure.code)
+            }
+        };
+    }
     report(run_quarantine(data_dir, command))
+}
+
+/// Exit code of a restore whose destination exists or has no folder: the
+/// interface then asks for another place (CU-03 A2).
+const EXIT_DESTINATION: u8 = 4;
+/// Exit code of a restore whose copy is damaged (CU-03 A3).
+const EXIT_CORRUPT: u8 = 5;
+
+struct RestoreFailure {
+    code: u8,
+    message: String,
+}
+
+impl From<String> for RestoreFailure {
+    fn from(message: String) -> Self {
+        Self {
+            code: EXIT_ERROR,
+            message,
+        }
+    }
 }
 
 fn run_quarantine(data_dir: &Path, command: &QuarantineCommand) -> Result<(), String> {
@@ -199,11 +236,11 @@ fn run_quarantine(data_dir: &Path, command: &QuarantineCommand) -> Result<(), St
             );
             Ok(())
         }
-        QuarantineCommand::Restore {
-            id,
-            to,
-            exclude_hash,
-        } => restore(data_dir, state, *id, to.as_deref(), *exclude_hash),
+        // Handled by `quarantine`, which gives it its own exit codes.
+        QuarantineCommand::Restore { .. } => {
+            drop(state);
+            Err("restore is handled separately".to_owned())
+        }
     }
 }
 
@@ -216,13 +253,13 @@ fn restore(
     id: QuarantineId,
     to: Option<&Path>,
     exclude_hash: bool,
-) -> Result<(), String> {
+) -> Result<(), RestoreFailure> {
     if !og_infra_windows::is_elevated() {
-        return Err(
+        return Err(RestoreFailure::from(
             "restaurar un archivo requiere una consola de administrador (ejecutar como \
              administrador)"
                 .to_owned(),
-        );
+        ));
     }
     let destination = to
         .map(std::path::absolute)
@@ -238,30 +275,39 @@ fn restore(
             actor: &actor,
             at: now(),
         })
-        .map_err(|error| match error {
-            RestoreQuarantinedError::NotFound => {
-                "no existe un elemento de cuarentena con ese identificador".to_owned()
-            }
-            RestoreQuarantinedError::NotInQuarantine(status) => {
-                format!("el elemento ya no esta en cuarentena: {}", status.as_str())
-            }
-            RestoreQuarantinedError::Vault(VaultError::DestinationExists) => {
-                "ya existe un archivo en el destino; elige otro con --to".to_owned()
-            }
-            RestoreQuarantinedError::Vault(VaultError::MissingFolder) => {
-                "la carpeta de destino no existe; elige otra con --to".to_owned()
-            }
-            RestoreQuarantinedError::Vault(VaultError::UnsafeDestination) => {
-                "la ruta de destino atraviesa un enlace o una union, o no es absoluta; \
-                 se rechaza por seguridad"
-                    .to_owned()
-            }
-            RestoreQuarantinedError::Vault(VaultError::Corrupt) => {
-                "la copia en cuarentena esta danada y no se puede recuperar; \
-                 el elemento queda marcado como irrecuperable"
-                    .to_owned()
-            }
-            other => other.to_string(),
+        .map_err(|error| {
+            let (code, message) = match error {
+                RestoreQuarantinedError::NotFound => (
+                    EXIT_ERROR,
+                    "no existe un elemento de cuarentena con ese identificador".to_owned(),
+                ),
+                RestoreQuarantinedError::NotInQuarantine(status) => (
+                    EXIT_ERROR,
+                    format!("el elemento ya no esta en cuarentena: {}", status.as_str()),
+                ),
+                RestoreQuarantinedError::Vault(VaultError::DestinationExists) => (
+                    EXIT_DESTINATION,
+                    "ya existe un archivo en el destino; elige otro con --to".to_owned(),
+                ),
+                RestoreQuarantinedError::Vault(VaultError::MissingFolder) => (
+                    EXIT_DESTINATION,
+                    "la carpeta de destino no existe; elige otra con --to".to_owned(),
+                ),
+                RestoreQuarantinedError::Vault(VaultError::UnsafeDestination) => (
+                    EXIT_ERROR,
+                    "la ruta de destino atraviesa un enlace o una union, o no es absoluta; \
+                     se rechaza por seguridad"
+                        .to_owned(),
+                ),
+                RestoreQuarantinedError::Vault(VaultError::Corrupt) => (
+                    EXIT_CORRUPT,
+                    "la copia en cuarentena esta danada y no se puede recuperar; \
+                     el elemento queda marcado como irrecuperable"
+                        .to_owned(),
+                ),
+                other => (EXIT_ERROR, other.to_string()),
+            };
+            RestoreFailure { code, message }
         })?;
 
     println!(
@@ -288,7 +334,7 @@ fn restore(
             Err(ManageExclusionsError::Duplicate(id)) => {
                 println!("El hash ya estaba excluido (exclusion {})", id.0);
             }
-            Err(error) => return Err(exclusion_message(error)),
+            Err(error) => return Err(RestoreFailure::from(exclusion_message(error))),
         }
     } else {
         println!("Aviso: se volvera a detectar en el proximo analisis salvo que excluyas su hash");

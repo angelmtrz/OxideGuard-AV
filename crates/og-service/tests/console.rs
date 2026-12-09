@@ -585,7 +585,11 @@ mod pipe {
         assert_eq!(done.files_scanned, 6);
         assert_eq!(done.threats_found, 1);
         assert!(done.finished_at.is_some());
-        assert!(!target.0.join("evil.bin").exists());
+        if target.0.join("evil.bin").exists() {
+            // The quarantine records why it failed in the history.
+            let events = client.call(request::Body::ListEvents(ListEvents::default()));
+            panic!("the threat was not quarantined: {events:?}");
+        }
         assert!(target.0.join("sub").join("clean0.txt").exists());
         assert_eq!(status.quarantined_items, 1);
         assert_eq!(status.scan.unwrap().job_id, done.job_id);

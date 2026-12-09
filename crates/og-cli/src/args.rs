@@ -94,7 +94,9 @@ Codigos de salida:
   0  scan: sin amenazas en los archivos analizados; otros comandos: correcto
   1  scan: se encontraron amenazas
   2  La operacion no pudo ejecutarse
-  3  service: la operacion requiere una consola de administrador";
+  3  service: la operacion requiere una consola de administrador
+  4  quarantine restore: el destino ya existe o su carpeta no existe
+  5  quarantine restore: la copia en cuarentena esta danada";
 
 const DEFAULT_MAX_SIZE_MB: u64 = 100;
 const DEFAULT_EVENT_LIMIT: u32 = 50;

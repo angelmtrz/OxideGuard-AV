@@ -2234,6 +2234,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "og-application"
+version = "0.1.0"
+dependencies = [
+ "og-domain",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "og-domain"
+version = "0.1.0"
+
+[[package]]
 name = "og-infra-ipc"
 version = "0.1.0"
 dependencies = [
@@ -2273,6 +2285,8 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "oxideguard-ui"
 version = "0.1.0"
 dependencies = [
+ "og-application",
+ "og-domain",
  "og-infra-ipc",
  "og-infra-windows",
  "og-proto",
