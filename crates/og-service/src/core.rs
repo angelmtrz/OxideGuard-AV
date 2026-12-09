@@ -42,6 +42,8 @@ pub struct Services {
     pub signatures: RwLock<Option<Arc<LoadedSignatures>>>,
     /// Held while a signature update runs, so two never overlap.
     pub update_lock: Mutex<()>,
+    /// What real-time watching has seen since the start (HU-29, HU-30).
+    pub monitor: crate::monitor::Counters,
 }
 
 /// The running service, independent of how it was started (by Windows or in
@@ -50,12 +52,18 @@ pub struct Core {
     services: Arc<Services>,
     pipe: PipeServer,
     updater: crate::updates::Updater,
+    watcher: crate::monitor::Watcher,
 }
 
 impl Core {
     /// Prepares the data folder, opens the databases and starts listening on
     /// `pipe_name`. The error is a message for the log or the console.
-    pub fn start(data_dir: &Path, pipe_name: &str, trust_clients: bool) -> Result<Self, String> {
+    pub fn start(
+        data_dir: &Path,
+        pipe_name: &str,
+        trust_clients: bool,
+        trace_monitor: bool,
+    ) -> Result<Self, String> {
         let started = Instant::now();
 
         fs::create_dir_all(data_dir).map_err(|error| {
@@ -126,6 +134,7 @@ impl Core {
             scan: Mutex::new(None),
             signatures: RwLock::new(signatures),
             update_lock: Mutex::new(()),
+            monitor: crate::monitor::Counters::default(),
         });
 
         // If the name is taken, another process got there first, perhaps to
@@ -141,6 +150,8 @@ impl Core {
         })?;
 
         let updater = crate::updates::Updater::start(services.clone());
+        // After the signatures, so a gap found at once can be scanned.
+        let watcher = crate::monitor::Watcher::start(services.clone(), pipe_name, trace_monitor);
 
         services
             .log
@@ -149,11 +160,14 @@ impl Core {
             services,
             pipe,
             updater,
+            watcher,
         })
     }
 
     /// Stops serving clients, records the stop and closes the databases.
     pub fn stop(self) {
+        // First, so the last positions read are saved while the database is open.
+        self.watcher.stop();
         self.updater.stop();
         self.pipe.stop();
         // A scan in progress is stopped and recorded as such.

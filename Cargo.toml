@@ -10,6 +10,7 @@ members = [
     "crates/og-infra-fs",
     "crates/og-infra-sqlite",
     "crates/og-infra-windows",
+    "crates/og-infra-monitor",
     "crates/og-infra-ipc",
     "crates/og-infra-update",
     "crates/og-proto",
@@ -29,6 +30,7 @@ publish = false
 og-domain = { path = "crates/og-domain" }
 og-application = { path = "crates/og-application" }
 og-infra-ipc = { path = "crates/og-infra-ipc" }
+og-infra-monitor = { path = "crates/og-infra-monitor" }
 og-infra-fs = { path = "crates/og-infra-fs" }
 og-infra-sqlite = { path = "crates/og-infra-sqlite" }
 og-infra-update = { path = "crates/og-infra-update" }

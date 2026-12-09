@@ -139,8 +139,38 @@ impl RunningScan {
 /// The folders a quick scan covers: where malware usually starts from or
 /// lands, for the user who asked. Folders that do not exist are left out.
 pub fn quick_scan_roots(client_sid: &str) -> Vec<PathBuf> {
+    quick_roots(og_infra_windows::user_profile(client_sid).into_iter())
+}
+
+/// What to scan when changes on `volume` (a drive such as `C:`) may have
+/// been missed (HU-29): the quick-scan folders of every user that are on
+/// it, or the whole volume if none is.
+pub fn volume_scan_roots(volume: &str) -> Vec<PathBuf> {
+    // shortcut: assumes profiles live in `%SystemDrive%\Users`; read the
+    // ProfileList registry key if relocated profiles must be covered.
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let users = PathBuf::from(format!(r"{system_drive}\Users"));
+    let profiles = std::fs::read_dir(users)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir());
+    let volume_root = PathBuf::from(format!(r"{volume}\"));
+    let roots: Vec<PathBuf> = quick_roots(profiles)
+        .into_iter()
+        .filter(|root| root.starts_with(&volume_root))
+        .collect();
+    if roots.is_empty() {
+        vec![volume_root]
+    } else {
+        roots
+    }
+}
+
+fn quick_roots(profiles: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(profile) = og_infra_windows::user_profile(client_sid) {
+    for profile in profiles {
         for relative in [
             "Desktop",
             "Downloads",

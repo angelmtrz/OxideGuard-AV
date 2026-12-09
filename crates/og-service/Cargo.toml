@@ -11,6 +11,7 @@ og-application.workspace = true
 og-domain.workspace = true
 og-infra-fs.workspace = true
 og-infra-ipc.workspace = true
+og-infra-monitor.workspace = true
 og-infra-sqlite.workspace = true
 og-infra-update.workspace = true
 og-infra-windows.workspace = true

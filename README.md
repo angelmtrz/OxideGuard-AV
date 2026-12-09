@@ -2,7 +2,7 @@
 
 Antivirus libre para Windows, escrito en Rust. Analiza archivos con reglas [YARA](https://virustotal.github.io/yara-x/) mediante el motor `yara-x`, guarda su estado en SQLite y tiene una interfaz de escritorio hecha con Tauri y Vue.
 
-> **Estado: en desarrollo, sin versión publicada.** Ya funcionan el escaneo bajo demanda, la cuarentena, el historial, las exclusiones, la actualización de firmas firmadas, la interfaz y el instalador. La protección en tiempo real está en construcción. Todavía no hay paquetes de firmas oficiales ni instalador firmado: no lo uses como única protección.
+> **Estado: en desarrollo, sin versión publicada.** Ya funcionan el escaneo bajo demanda, la cuarentena, el historial, las exclusiones, la actualización de firmas firmadas, la interfaz y el instalador. El servicio ya vigila en tiempo real los archivos que cambian y los programas que arrancan, pero todavía no los analiza: la protección en tiempo real está en construcción. Todavía no hay paquetes de firmas oficiales ni instalador firmado: no lo uses como única protección.
 
 ## Qué es y qué no es
 
@@ -26,7 +26,8 @@ OxideGuard es una **segunda capa de protección junto a Microsoft Defender**, no
 | Interfaz de escritorio y notificaciones de Windows | Disponible |
 | Escáner por línea de comandos (`og-cli`) | Disponible |
 | Instalador | Disponible, sin firma de código |
-| Protección en tiempo real (registro de cambios de NTFS y ETW) | En desarrollo |
+| Vigilancia en tiempo real: cambios de archivos (registro de cambios de NTFS) e inicio de programas (ETW) | Disponible, solo registra; pendiente de verificar en una VM |
+| Análisis en tiempo real de lo vigilado y respuesta automática | En desarrollo |
 | Autoprotección del servicio y de sus archivos | Planificada |
 | Anti-ransomware por comportamiento y señuelos | Planificada |
 | Panel de protecciones de Windows (acceso controlado a carpetas y reglas ASR de Defender) | Planificada |
@@ -60,7 +61,7 @@ El servicio es un workspace de Cargo organizado por capas (Clean Architecture). 
 | --- | --- |
 | `og-domain` | Entidades y puertos. Sin dependencias (CI lo comprueba). |
 | `og-application` | Casos de uso: escanear, poner en cuarentena, restaurar, actualizar firmas, gestionar exclusiones. |
-| `og-infra-*` | Adaptadores: YARA, sistema de archivos, SQLite, Named Pipe, actualizaciones y Windows. Solo `og-infra-windows` puede usar `unsafe`. |
+| `og-infra-*` | Adaptadores: YARA, sistema de archivos, SQLite, Named Pipe, actualizaciones, vigilancia en tiempo real y Windows. Solo `og-infra-windows` puede usar `unsafe`. |
 | `og-signatures` | Formato, firma y verificación de los paquetes de firmas. |
 | `og-proto` | Mensajes entre el servicio y la interfaz. |
 | `og-service`, `og-cli`, `og-sigtool` | Ejecutables: servicio, escáner y herramienta del publicador de firmas. |

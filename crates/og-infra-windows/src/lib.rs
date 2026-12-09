@@ -12,6 +12,8 @@ mod delete;
 #[cfg(windows)]
 mod elevate;
 #[cfg(windows)]
+mod etw;
+#[cfg(windows)]
 mod http;
 #[cfg(windows)]
 mod ntfs;
@@ -162,6 +164,62 @@ pub fn ntfs_file_ref(file: &File) -> Option<NtfsFileRef> {
 #[cfg(not(windows))]
 pub fn ntfs_file_ref(_file: &File) -> Option<NtfsFileRef> {
     None
+}
+
+/// The state of a volume's change journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsnJournalInfo {
+    /// Changes when the journal is deleted and created again; USNs of
+    /// different journals are not comparable.
+    pub id: u64,
+    /// The oldest record still kept; older ones have been purged.
+    pub first_usn: i64,
+    /// Where the next record will be written.
+    pub next_usn: i64,
+}
+
+/// Reads the change journal of an NTFS volume (HU-29). Opening it fails
+/// with `Unsupported` if the volume is not NTFS, and needs administrator
+/// rights.
+#[cfg(windows)]
+pub use ntfs::UsnJournal;
+
+/// Makes the blocking call `thread` is waiting in, such as
+/// [`UsnJournal::read`], fail at once. Has no effect if the thread is not
+/// blocked in one, so a caller that wants the thread to stop must also tell
+/// it so, and retry until it ends. Returns true if a call was cancelled.
+#[cfg(windows)]
+pub fn cancel_blocking_io<T>(thread: &std::thread::JoinHandle<T>) -> bool {
+    system::cancel_blocking_io(thread)
+}
+
+/// A process start reported by the kernel (HU-30).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStart {
+    pub process_id: u32,
+    pub parent_id: u32,
+    /// Path of the program as the kernel knows it, starting with the
+    /// device, such as `\Device\HarddiskVolume3\Windows\notepad.exe`.
+    pub image: String,
+}
+
+/// Creates the real-time ETW session `session` for process starts and
+/// calls `on_start` for each one, on this thread, until the session stops:
+/// through [`stop_trace`], or because someone else stopped it. Then returns
+/// `Ok`. A session with the same name left from an earlier run is replaced.
+/// Needs administrator rights.
+#[cfg(windows)]
+pub fn trace_process_starts(
+    session: &str,
+    on_start: &mut dyn FnMut(ProcessStart),
+) -> io::Result<()> {
+    etw::trace_process_starts(session, on_start)
+}
+
+/// Stops the ETW session with this name.
+#[cfg(windows)]
+pub fn stop_trace(session: &str) -> io::Result<()> {
+    etw::stop_trace(session)
 }
 
 /// Marks an open file so that it is deleted when `file` is closed.

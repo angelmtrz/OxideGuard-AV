@@ -32,7 +32,7 @@ pub use quarantine::{
 };
 pub use scan::{Detection, ScanEngine, ScanError, Verdict};
 pub use scan_job::{ScanJob, ScanJobId, ScanJobStore, ScanKind, ScanStatus};
-pub use settings::{SETTING_UPDATE_URL, SettingStore};
+pub use settings::{SETTING_UPDATE_URL, SETTING_USN_CURSOR_PREFIX, SettingStore};
 pub use signatures::{
     InstallError, InstalledFiles, PackageInfo, SignatureInstaller, SignatureVersion,
     SignatureVersionStore,

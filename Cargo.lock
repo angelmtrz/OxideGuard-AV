@@ -1610,6 +1610,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "og-infra-monitor"
+version = "0.1.0"
+dependencies = [
+ "og-infra-windows",
+]
+
+[[package]]
 name = "og-infra-sqlite"
 version = "0.1.0"
 dependencies = [
@@ -1661,6 +1668,7 @@ dependencies = [
  "og-domain",
  "og-infra-fs",
  "og-infra-ipc",
+ "og-infra-monitor",
  "og-infra-sqlite",
  "og-infra-update",
  "og-infra-windows",
